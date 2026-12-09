@@ -30,6 +30,7 @@ defmodule Beaver.Composer do
 
   @doc false
   def create_pass(%MLIR.Pass{} = pass, _ctx), do: pass
+  def create_pass(:cfg_licm, _ctx), do: MLIR.Pass.cfg_licm()
 
   def create_pass(%MLIR.Transform.FixedPoint{} = fixed_point, ctx) do
     inner_pipeline = beaverOpPassManagerCreate()

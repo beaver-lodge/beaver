@@ -17,7 +17,33 @@ defmodule Beaver.MLIR.Conversion.Callbacks do
     {:conversion_pattern_1_to_n, 3, :pattern_result, :reply_pattern}
   ]
   @messages Enum.map(@callbacks, fn {kind, arity, _, _} -> {kind, arity + 5} end)
+  @cb_table_key :beaver_conversion_callback_table
   defguard is_message(message) when is_tuple(message) and {elem(message, 0), tuple_size(message)} in @messages
+
+  @doc false
+  def with_callback_table(fun) when is_function(fun, 1) do
+    prev = Process.get(@cb_table_key)
+    Process.put(@cb_table_key, %{})
+
+    register = fn callback when is_function(callback) ->
+      table = Process.get(@cb_table_key)
+      slot = map_size(table)
+      Process.put(@cb_table_key, Map.put(table, slot, callback))
+      {:beaver_cb_slot, slot}
+    end
+
+    try do
+      fun.(register)
+    after
+      if prev == nil, do: Process.delete(@cb_table_key), else: Process.put(@cb_table_key, prev)
+    end
+  end
+
+  defp resolve_callback({:beaver_cb_slot, slot}) when is_integer(slot) do
+    Process.get(@cb_table_key) |> Map.fetch!(slot)
+  end
+
+  defp resolve_callback(callback) when is_function(callback), do: callback
 
   for {kind, arity, normalize, reply} <- @callbacks do
     args = Macro.generate_arguments(arity, __MODULE__)
@@ -27,6 +53,8 @@ defmodule Beaver.MLIR.Conversion.Callbacks do
         if unquote(kind) in [:conversion_pattern, :conversion_pattern_1_to_n],
           do: elem(MLIR.ConversionPattern.unwrap_callback(callback), 1),
           else: callback
+
+      callback = resolve_callback(callback)
 
       invoke(
         token,

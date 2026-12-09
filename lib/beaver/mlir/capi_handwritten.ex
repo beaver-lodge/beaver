@@ -13,13 +13,16 @@ defmodule Beaver.MLIR.CAPI.Handwritten do
         transform_state_payload_ops transform_state_payload_values transform_state_params
         context_attach_diagnostic_handler
         mlir_type_of_enif_obj read_opaque_ptr
+        type_parse string_attr op_get_attr op_has_attr op_get_attr_value
+        op_remove_attr op_remove_discardable_attr op_blocks entity_is_null
       )}, {3, ~w(
         callback_reply_code cuda_func_set_attribute cuda_memcpy_dtod compile_llvm_ir_to_ptx
-        extract_function_module safepoint_analyze
+        extract_function_module split_mlir_module safepoint_analyze batch_live_out
         conversion_target_add_static jit_invoke_with_terms jit_invoke_with_terms_cpu_bound
         jit_invoke_with_terms_io_bound type_converter_reply_value
+        type_is_dynamic_named op_set_attr entity_equal
       )}, {1, ~w(
-        analysis_create analysis_close transform_close
+        analysis_create analysis_close transform_close find_non_dominating_uses
         executor_snapshot executor_release
         action_tracing_drain
         action_tracing_detach cuda_device_name cuda_device_compute_capability cuda_module_load cuda_module_unload
@@ -33,8 +36,14 @@ defmodule Beaver.MLIR.CAPI.Handwritten do
         unranked_memref_descriptor_deallocate_with_c unranked_memref_descriptor_deallocate_with_enif
         unranked_memref_descriptor_empty unranked_memref_descriptor_get_offset unranked_memref_descriptor_get_rank
         unranked_memref_descriptor_get_sizes unranked_memref_descriptor_get_strides
+        value_identity block_identity op_identity op_name
+        value_is_result value_is_argument value_owner value_owner_block value_parent_block
+        value_type_string type_to_string_fast attr_value
+        block_ops block_args block_first_op block_terminator
+        op_operands op_results op_successors op_block op_next op_parent
+        value_uses value_has_uses op_operand_owner op_operand_number attr_dense_i64_values
       )}, {5, ~w(
-        action_tracing_attach safepoint_lower_resumable
+        action_tracing_attach safepoint_lower_resumable find_ops
       )}, {0, ~w(
         execution_build_mode execution_clock llvm_host_target
         cuda_available cuda_device_count cuda_synchronize triton_register_passes peak_rss process_cpu_time
@@ -42,7 +51,11 @@ defmodule Beaver.MLIR.CAPI.Handwritten do
       )}, {9, ~w(
         cuda_launch_kernel
       )}, {7, ~w(
-        infer_return_types infer_return_type_components compile_to_object
+        infer_return_types infer_return_type_components
+      )}, {10, ~w(
+        compile_to_object link_to_object
+      )}, {12, ~w(
+        compile_to_objects link_to_objects
       )}, {6, ~w(
         declarative_pattern_add
       )}], name <- names, do: {String.to_atom("beaver_raw_" <> name), arity}

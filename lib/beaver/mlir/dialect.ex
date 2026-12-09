@@ -63,6 +63,10 @@ defmodule Beaver.MLIR.Dialect do
     if {f, 0} in CAPI.__info__(:functions), do: apply(CAPI, f, []), else: nil
   end
 
+  @doc "Returns the namespace string of a loaded `MLIR.Dialect` handle."
+  @spec namespace(t()) :: String.t()
+  def namespace(%__MODULE__{} = dialect), do: dialect |> CAPI.mlirDialectGetNamespace() |> to_string()
+
   for d <- Beaver.MLIR.Dialect.Registry.dialects() do
     @doc "Return the dialect name `#{d}` as a bitstring."
     def unquote(String.to_atom(d))(), do: unquote(d)

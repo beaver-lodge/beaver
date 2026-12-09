@@ -211,6 +211,62 @@ pub fn safepoint_lower_resumable(env: beam.env, _: c_int, args: [*c]const beam.t
     }
     return if (tuple_mode) beam.make_ok_term(env, beam.make_u64(env, frame_bytes)) else beam.make_ok(env);
 }
+const NonDomUseCollector = struct {
+    env: beam.env,
+    entries: std.array_list.Managed(beam.term) = .init(beam.allocator),
+    failed: bool = false,
+    fn collect(val: m.Value.T, op: m.Operation.T, index: u64, user_data: ?*anyopaque) callconv(.c) void {
+        const self: *@This() = @ptrCast(@alignCast(user_data orelse return));
+        if (self.failed) return;
+        const v_term = m.Value.resource.make_kind(self.env, val) catch {
+            self.failed = true;
+            return;
+        };
+        const op_term = m.Operation.resource.make_kind(self.env, op) catch {
+            self.failed = true;
+            return;
+        };
+        var entry = [_]beam.term{ v_term, op_term, beam.make_u64(self.env, index) };
+        self.entries.append(beam.make_tuple(self.env, &entry)) catch {
+            self.failed = true;
+        };
+    }
+};
+pub fn find_non_dominating_uses(env: beam.env, _: c_int, args: [*c]const beam.term) !beam.term {
+    const func_op = try m.Operation.resource.fetch(env, args[0]);
+    var collector = NonDomUseCollector{ .env = env };
+    defer collector.entries.deinit();
+    if (!c.beaverFindNonDominatingUses(func_op, NonDomUseCollector.collect, &collector) or collector.failed) {
+        return error.NonDominatingUseScanFailed;
+    }
+    return beam.make_term_list(env, collector.entries.items);
+}
+const LiveOutCollector = struct {
+    env: beam.env,
+    entries: std.array_list.Managed(beam.term) = .init(beam.allocator),
+    failed: bool = false,
+    fn collect(block_idx: u64, val_idx: u64, user_data: ?*anyopaque) callconv(.c) void {
+        const self: *@This() = @ptrCast(@alignCast(user_data orelse return));
+        if (self.failed) return;
+        var pair = [_]beam.term{ beam.make_u64(self.env, block_idx), beam.make_u64(self.env, val_idx) };
+        self.entries.append(beam.make_tuple(self.env, &pair)) catch {
+            self.failed = true;
+        };
+    }
+};
+pub fn batch_live_out(env: beam.env, _: c_int, args: [*c]const beam.term) !beam.term {
+    const func_op = try m.Operation.resource.fetch(env, args[0]);
+    const blocks = try Range(m.Block).decode(env, args[1], beam.allocator);
+    defer beam.allocator.free(blocks);
+    const values = try Range(m.Value).decode(env, args[2], beam.allocator);
+    defer beam.allocator.free(values);
+    var collector = LiveOutCollector{ .env = env };
+    defer collector.entries.deinit();
+    if (!c.beaverBatchLiveOut(func_op, blocks.ptr, blocks.len, values.ptr, values.len, LiveOutCollector.collect, &collector) or collector.failed) {
+        return error.BatchLiveOutFailed;
+    }
+    return beam.make_term_list(env, collector.entries.items);
+}
 pub fn open(env: beam.env) void {
     Resource.open(env);
 }
@@ -221,4 +277,6 @@ pub const nifs = .{
     prelude.beaverRawNIFDirtyCPU(@This(), "analysis_mutation", 2),
     prelude.beaverRawNIFDirtyCPU(@This(), "safepoint_analyze", 3),
     prelude.beaverRawNIFDirtyCPU(@This(), "safepoint_lower_resumable", 5),
+    prelude.beaverRawNIFDirtyCPU(@This(), "find_non_dominating_uses", 1),
+    prelude.beaverRawNIFDirtyCPU(@This(), "batch_live_out", 3),
 };

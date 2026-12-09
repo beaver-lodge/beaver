@@ -144,7 +144,7 @@ defmodule Beaver.SSA.Flow do
   end
 
   @doc "Adds deterministic layout, roots, block entries and bounded-work poll points to a function."
-  def allocate(f, schema, block_work) do
+  def allocate(f, schema, block_work, opts \\ []) do
     fields = schema.schema()
     kp = fields.block[:parameters]
     ki = fields.block[:instructions]
@@ -173,7 +173,7 @@ defmodule Beaver.SSA.Flow do
     wl = fn i, l -> then({elem(bt, i), wh.(elem(bt, i), l)}, fn {b, h} -> wl2.(b[ki], h, wx.(b[exit], l, h)) end) end
     lv1 = fn i, {a, q} -> then(elem(wl.(i, a), 0), &if(ag(a, i) == &1, do: {a, q}, else: {as(a, i, &1), true})) end
     lv = fix(&Enum.reduce((bc - 1)..0//-1, {&1, false}, lv1), an(bc, ms()))
-    {es, ps} = safepoints(bt, bc, wl, lv, schema, fields, block_work)
+    {es, ps} = safepoints(bt, bc, wl, lv, schema, fields, block_work, opts)
 
     po = fn b, o ->
       (((i = Enum.at(b[ki], o)) && i[ko]) || schema.exit_values(b[exit], :defs)) ++ ((o == 0 && b[kp]) || [])
@@ -187,10 +187,12 @@ defmodule Beaver.SSA.Flow do
     Map.merge(f, zmap(~w(layout frame_size roots entries points), [ly, Enum.max(ly, fn -> -1 end) + 1, rts, es, ps]))
   end
 
-  defp safepoints(bt, bc, wl, lv, schema, fields, block_work) do
+  defp safepoints(bt, bc, wl, lv, schema, fields, block_work, opts) do
     ki = fields.block[:instructions]
     target = fields.edge[:target]
     exit = fields.block[:exit]
+    pre_poll = Keyword.get(opts, :pre_poll)
+    reset_exit = Keyword.get(opts, :reset_exit_distance)
     m0 = fn i, {o, l} -> zmap(~w(block offset live poll), [i, o, Enum.sort(l), false]) end
     e2 = fn i, ps, {e, p, c} -> {[c | e], Enum.reverse(rows(ps, &m0.(i, &1))) ++ p, c + length(ps)} end
     {er, pr, pn} = Enum.reduce(0..(bc - 1)//1, {[], [], 0}, &e2.(&1, elem(wl.(&1, lv), 1), &2))
@@ -198,10 +200,24 @@ defmodule Beaver.SSA.Flow do
     {sp, mx} = {&as(&1, &2, %{ag(&1, &2) | "poll" => true}), &as(&1, &2, max(ag(&1, &2), &3))}
     bs = for(i <- 0..(bc - 1)//1, e <- schema.edges(elem(bt, i)[exit]), e[target] <= i, do: elem(et, e[target]))
     {m1, pa} = {&if(&1 > &2, do: mx.(&3, &1, &4), else: &3), Enum.reduce((pn > 0 && [0 | bs]) || [], p0, &sp.(&2, &1))}
-    me = fn b, k, m, c -> Enum.reduce(schema.edges(b[exit]), m, &m1.(elem(et, &1[target]), k, &2, c)) end
+
+    me = fn b, k, m, c ->
+      nc = if reset_exit && reset_exit.(b[exit]), do: 0, else: c
+      Enum.reduce(schema.edges(b[exit]), m, &m1.(elem(et, &1[target]), k, &2, nc))
+    end
+
     p2 = fn k, a, m, b, p, c -> {as(a, k, p), (p["offset"] < length(b[ki]) && mx.(m, k + 1, c)) || me.(b, k, m, c)} end
-    p1 = fn k, a, m, d, p -> p2.(k, a, m, elem(bt, p["block"]), p, if(p["poll"], do: 1, else: d + 1)) end
-    pd = fn k, {a, m} -> p1.(k, a, m, ag(m, k), ag(if(ag(m, k) >= block_work, do: sp.(a, k), else: a), k)) end
+
+    pd = fn k, {a, m} ->
+      d = ag(m, k)
+      p = ag(a, k)
+      b = elem(bt, p["block"])
+      force? = d >= block_work or (not p["poll"] and pre_poll != nil and pre_poll.(k, p, b, d, a))
+      a = if force?, do: sp.(a, k), else: a
+      p = ag(a, k)
+      p2.(k, a, m, b, p, if(p["poll"], do: 1, else: d + 1))
+    end
+
     ps = Enum.reduce(0..(pn - 1)//1, {pa, an(pn, 0)}, pd) |> elem(0) |> :array.to_list()
     {es, ps}
   end

@@ -36,7 +36,7 @@ defmodule Beaver.MLIR.Module do
     mod = CAPI.mlirModuleFromOperation(op)
 
     if MLIR.null?(mod) do
-      CAPI.mlirOperationGetRegion(op, 0) |> MLIR.Region.first_block()
+      Operation.region(op, 0) |> MLIR.Region.first_block()
     else
       CAPI.mlirModuleGetBody(mod)
     end
@@ -81,6 +81,36 @@ defmodule Beaver.MLIR.Module do
 
   def with_module(%__MODULE__{} = module, _opts, fun) when is_function(fun, 1),
     do: Beaver.Native.with_resource(module, &destroy/1, fun)
+
+  @doc """
+  Partitions `module` into up to `partitions` balanced MLIR module slices using Mojo-style LPT
+  makespan binning over defined functions. Caller owns the returned modules and must destroy them
+  (or use `with_split/4`).
+
+  Options:
+  - `:unique_suffix` - optional suffix appended to internal/private LLVM functions when externalized
+    across partitions so multiple split modules can link into one shared library without collisions.
+  """
+  @spec split(t() | Operation.t(), pos_integer(), keyword()) :: [t()]
+  def split(module_or_op, partitions, opts \\ []) when is_integer(partitions) and partitions > 0 and is_list(opts) do
+    op = Operation.from_module(module_or_op)
+    suffix = Keyword.get(opts, :unique_suffix, "")
+    unless is_binary(suffix), do: raise(ArgumentError, ":unique_suffix must be a binary")
+    raw_mods = CAPI.beaver_raw_split_mlir_module(op.ref, partitions, suffix)
+    Enum.map(raw_mods, &Beaver.Native.check!/1)
+  end
+
+  @doc "Splits `module_or_op` into balanced slices, runs `fun.(slices)`, and always destroys all slices."
+  @spec with_split(t() | Operation.t(), pos_integer(), keyword(), ([t()] -> result)) :: result when result: var
+  def with_split(module_or_op, partitions, opts \\ [], fun) when is_function(fun, 1) do
+    slices = split(module_or_op, partitions, opts)
+
+    try do
+      fun.(slices)
+    after
+      Enum.each(slices, &destroy/1)
+    end
+  end
 
   @impl Access
   def fetch(module, attribute), do: Operation.fetch(Operation.from_module(module), attribute)

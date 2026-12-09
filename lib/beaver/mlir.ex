@@ -63,18 +63,58 @@ defmodule Beaver.MLIR do
   }
 
   @doc "Get the MLIR context of an MLIR entity."
+  for {mod, fun} <- [
+        {Operation, :mlirOperationGetContext},
+        {Attribute, :mlirAttributeGetContext},
+        {Type, :mlirTypeGetContext},
+        {Value, :mlirValueGetContext},
+        {Module, :mlirModuleGetContext},
+        {Location, :mlirLocationGetContext},
+        {Dialect, :mlirDialectGetContext},
+        {Identifier, :mlirIdentifierGetContext},
+        {AffineMap, :mlirAffineMapGetContext},
+        {Diagnostic, :mlirDiagnosticGetLocation}
+      ],
+      mod != Diagnostic do
+    def context(%unquote(mod){} = entity), do: CAPI.unquote(fun)(entity)
+  end
+
   def context(%m{} = entity) do
     entity_name = extract_entity_name(m)
     apply(CAPI, :"mlir#{entity_name}GetContext", [entity])
   end
 
   @doc "Get the MLIR location of an MLIR entity."
+  for {mod, fun} <- [
+        {Operation, :mlirOperationGetLocation},
+        {Value, :mlirValueGetLocation},
+        {Diagnostic, :mlirDiagnosticGetLocation}
+      ] do
+    def location(%unquote(mod){} = entity), do: CAPI.unquote(fun)(entity)
+  end
+
   def location(%m{} = entity) do
     entity_name = extract_entity_name(m)
     apply(CAPI, :"mlir#{entity_name}GetLocation", [entity])
   end
 
   @doc "Compare two MLIR entities."
+  for {mod, kind} <- [
+        {Operation, :operation},
+        {Block, :block},
+        {Value, :value},
+        {Attribute, :attribute},
+        {Type, :type},
+        {Region, :region},
+        {MLIR.Context, :context},
+        {Location, :location},
+        {Dialect, :dialect},
+        {Identifier, :identifier}
+      ] do
+    def equal?(%unquote(mod){ref: a}, %unquote(mod){ref: b}),
+      do: CAPI.beaver_raw_entity_equal(unquote(kind), a, b)
+  end
+
   def equal?(%m{} = a, %m{} = b) do
     entity_name = extract_entity_name(m)
     apply(CAPI, :"mlir#{entity_name}Equal", [a, b]) |> Native.to_term()
@@ -89,6 +129,15 @@ defmodule Beaver.MLIR do
     ctx = context(a)
     equal?(a, Beaver.Deferred.resolve(b, ctx))
   end
+
+  @doc """
+  Returns an opaque integer identity key for an MLIR `Value`, `Block`, or `Operation` suitable for
+  use in `Map` keys and `MapSet` membership checks.
+  """
+  @spec identity(Value.t() | Block.t() | Operation.t()) :: non_neg_integer()
+  def identity(%Value{ref: ref}), do: CAPI.beaver_raw_value_identity(ref)
+  def identity(%Block{ref: ref}), do: CAPI.beaver_raw_block_identity(ref)
+  def identity(%Operation{ref: ref}), do: CAPI.beaver_raw_op_identity(ref)
 
   @type nullable() ::
           Attribute.t()
@@ -108,6 +157,31 @@ defmodule Beaver.MLIR do
   functions that require a non-null entity.
   """
   @spec null?(nullable()) :: boolean()
+  for {mod, kind} <- [
+        {Operation, :operation},
+        {Block, :block},
+        {Value, :value},
+        {Attribute, :attribute},
+        {Type, :type},
+        {Region, :region},
+        {Module, :module},
+        {MLIR.OpOperand, :op_operand},
+        {SymbolTable, :symbol_table},
+        {Location, :location},
+        {MLIR.Context, :context},
+        {Dialect, :dialect},
+        {MLIR.DialectRegistry, :dialect_registry},
+        {ExecutionEngine, :execution_engine}
+      ] do
+    def null?(%unquote(mod){ref: ref}), do: CAPI.beaver_raw_entity_is_null(unquote(kind), ref)
+  end
+
+  def null?(%MLIR.StringRef{}), do: false
+  def null?(%Identifier{}), do: false
+  def null?(%AffineMap{}), do: false
+  def null?(%OpPassManager{}), do: false
+  def null?(%MLIR.Diagnostic{}), do: false
+
   def null?(%m{} = entity) do
     entity_name = extract_entity_name(m)
     f = :"beaverIsNull#{entity_name}"
@@ -228,6 +302,32 @@ defmodule Beaver.MLIR do
   def to_string(%Beaver.MLIR.Module{} = module, opts), do: module |> Operation.from_module() |> to_string(opts)
   def to_string(%PassManager{} = pm, _opts), do: pm |> mlirPassManagerGetAsOpPassManager() |> __MODULE__.to_string()
   def to_string(%Deferred{} = deferred, opts), do: Deferred.resolve(deferred, Deferred.context(opts)) |> to_string(opts)
+  def to_string(%MLIR.StringRef{ref: ref}, _opts), do: CAPI.beaver_raw_to_string_StringRef(ref)
+
+  def to_string(%Type{ref: ref}, _opts) do
+    if CAPI.beaver_raw_entity_is_null(:type, ref),
+      do: {:error, "Type is null"},
+      else: CAPI.beaver_raw_type_to_string_fast(ref)
+  end
+
+  def to_string(%Attribute{ref: ref}, _opts) do
+    if CAPI.beaver_raw_entity_is_null(:attribute, ref),
+      do: {:error, "Attribute is null"},
+      else: CAPI.beaver_raw_to_string_Attribute(ref)
+  end
+
+  def to_string(%Value{ref: ref}, _opts) do
+    if CAPI.beaver_raw_entity_is_null(:value, ref),
+      do: {:error, "Value is null"},
+      else: CAPI.beaver_raw_to_string_Value(ref)
+  end
+
+  def to_string(%Identifier{ref: ref}, _opts), do: CAPI.beaver_raw_to_string_Identifier(ref)
+  def to_string(%Location{ref: ref}, _opts) do
+    if CAPI.beaver_raw_entity_is_null(:location, ref),
+      do: {:error, "Location is null"},
+      else: CAPI.beaver_raw_to_string_Location(ref)
+  end
 
   def to_string(%m{} = entity, _opts) do
     entity_name = extract_entity_name(m)

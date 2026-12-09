@@ -101,6 +101,23 @@ defmodule Beaver.MLIR.Context do
   @doc "Whether context uniquing is protected by thread-safe locks."
   def thread_safe?(%__MODULE__{} = ctx), do: beaverContextIsThreadSafeLockingEnabled(ctx) |> Native.to_term()
 
+  @doc "Enables or disables MLIR multithreading on `ctx` and returns `ctx`."
+  @spec enable_multithreading(t(), boolean()) :: t()
+  def enable_multithreading(%__MODULE__{} = ctx, enable \\ true) when is_boolean(enable) do
+    mlirContextEnableMultithreading(ctx, enable)
+    ctx
+  end
+
+  @doc "Returns whether MLIR multithreading is currently enabled on `ctx`."
+  @spec multithreading_enabled?(t()) :: boolean()
+  def multithreading_enabled?(%__MODULE__{} = ctx),
+    do: beaverContextIsMultithreadingEnabled(ctx) |> Native.to_term()
+
+  @doc "Returns the number of MLIR threads currently active on `ctx`."
+  @spec num_threads(t()) :: non_neg_integer()
+  def num_threads(%__MODULE__{} = ctx),
+    do: mlirContextGetNumThreads(ctx) |> Native.to_term()
+
   def destroy(%__MODULE__{} = ctx) do
     if beaverContextHasActiveTransientScope(ctx) |> Native.to_term(),
       do: raise(ArgumentError, "cannot destroy a context with an active transient scope")

@@ -17,6 +17,27 @@ defmodule Beaver.MLIR.Region do
   defdelegate destroy(region), to: CAPI, as: :mlirRegionDestroy
   defdelegate append(region, block), to: CAPI, as: :mlirRegionAppendOwnedBlock
   defdelegate insert(region, index, block), to: CAPI, as: :mlirRegionInsertOwnedBlock
+
+  @doc "Inserts owned `block` into `region` immediately after `ref_block`, returning `block`."
+  @spec insert_after(t(), MLIR.Block.t(), MLIR.Block.t()) :: MLIR.Block.t()
+  def insert_after(%__MODULE__{} = region, %MLIR.Block{} = ref_block, %MLIR.Block{} = block) do
+    CAPI.mlirRegionInsertOwnedBlockAfter(region, ref_block, block)
+    block
+  end
+
+  @doc "Inserts owned `block` into `region` immediately before `ref_block`, returning `block`."
+  @spec insert_before(t(), MLIR.Block.t(), MLIR.Block.t()) :: MLIR.Block.t()
+  def insert_before(%__MODULE__{} = region, %MLIR.Block{} = ref_block, %MLIR.Block{} = block) do
+    CAPI.mlirRegionInsertOwnedBlockBefore(region, ref_block, block)
+    block
+  end
+
+  @doc "Erases all blocks unreachable from the entry block of `region`, returning `region`."
+  @spec erase_unreachable_blocks(t()) :: t()
+  def erase_unreachable_blocks(%__MODULE__{} = region) do
+    CAPI.beaverRegionEraseUnreachableBlocks(region)
+    region
+  end
   @doc "Returns the first block in `region`, or `nil` if the region is empty."
   @spec first_block(t()) :: MLIR.Block.t() | nil
   def first_block(%__MODULE__{} = region) do

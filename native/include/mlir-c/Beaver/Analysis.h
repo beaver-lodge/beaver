@@ -29,6 +29,11 @@ MLIR_CAPI_EXPORTED MlirLogicalResult beaverInferReturnComponents(
     intptr_t nOperands, MlirValue *operands, MlirAttribute attributes,
     MlirAttribute properties, intptr_t nRegions, MlirRegion *regions,
     MlirShapedTypeComponentsCallback callback, void *data);
+typedef void (*BeaverNonDomUseCallback)(MlirValue, MlirOperation, uint64_t, void *);
+MLIR_CAPI_EXPORTED bool beaverFindNonDominatingUses(MlirOperation func, BeaverNonDomUseCallback callback, void *data);
+typedef void (*BeaverLiveOutCallback)(uint64_t, uint64_t, void *);
+MLIR_CAPI_EXPORTED bool beaverBatchLiveOut(MlirOperation func, const MlirBlock *blocks, size_t numBlocks,
+    const MlirValue *values, size_t numValues, BeaverLiveOutCallback callback, void *data);
 MLIR_CAPI_EXPORTED MlirLogicalResult beaverConversionRun(
     unsigned mode, MlirOperation root, MlirConversionTarget target,
     MlirFrozenRewritePatternSet patterns, MlirConversionConfig config, MlirStringCallback report, void *data);

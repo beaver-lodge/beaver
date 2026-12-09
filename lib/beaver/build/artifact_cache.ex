@@ -16,17 +16,30 @@ defmodule Beaver.Build.ArtifactCache do
   end
 
   def digest(bytes), do: :crypto.hash(:sha256, bytes) |> Base.encode16(case: :lower)
-  @doc "Maps JSON inputs through a revisioned analysis cache and returns the number of newly built entries."
-  def map_json!(items, directory, revision, ready?, build) do
-    Enum.map_reduce(items, 0, fn item, count ->
-      if ready?.(item) do
-        {item, count}
-      else
-        path = Path.join(directory, digest([revision, JSON.encode!(item)]))
-        {value, hit?} = fetch_json!(path <> ".json", path <> ".sha256", build, [item])
-        {value, count + if(hit?, do: 0, else: 1)}
-      end
-    end)
+  @doc """
+  Maps JSON inputs through a revisioned analysis cache and returns `{values, newly_built_count}`.
+
+  When `:max_concurrency` > 1 (or via `Beaver.Parallel.default_concurrency/1`), runs cache lookups
+  and builds in parallel while preserving original input order.
+  """
+  def map_json!(items, directory, revision, ready?, build, opts \\ []) do
+    pairs =
+      Beaver.Parallel.map!(
+        items,
+        fn item ->
+          if ready?.(item) do
+            {item, 0}
+          else
+            path = Path.join(directory, digest([revision, JSON.encode!(item)]))
+            {value, hit?} = fetch_json!(path <> ".json", path <> ".sha256", build, [item])
+            {value, if(hit?, do: 0, else: 1)}
+          end
+        end,
+        Keyword.put(opts, :tagged, false)
+      )
+
+    {values, deltas} = Enum.unzip(pairs)
+    {values, Enum.sum(deltas)}
   end
 
   @doc "Opens a manifest bundle; a present manifest must have a valid checksum."

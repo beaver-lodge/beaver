@@ -257,12 +257,14 @@ defmodule Beaver.MLIR.Conversion.Plan do
         false -> :apply
       end
 
-    Native.with_resource(ConversionTarget.create(context, target_opts), &ConversionTarget.destroy/1, fn target ->
-      TypeConverter.with(target_opts, fn converter ->
-        patterns = RewritePatternSet.create(context)
-        populate_or_destroy!(plan.entries, context, target, converter, patterns, plan.timeout)
-        # Conversion owns the frozen set once submitted, including worker failure.
-        apply(MLIR.Conversion, function, [plan.mode, ir, target, patterns, opts])
+    MLIR.Conversion.Callbacks.with_callback_table(fn register ->
+      Native.with_resource(ConversionTarget.create(context, target_opts), &ConversionTarget.destroy/1, fn target ->
+        TypeConverter.with(target_opts, fn converter ->
+          patterns = RewritePatternSet.create(context)
+          populate_or_destroy!(plan.entries, context, target, converter, patterns, plan.timeout, register)
+          # Conversion owns the frozen set once submitted, including worker failure.
+          apply(MLIR.Conversion, function, [plan.mode, ir, target, patterns, opts])
+        end)
       end)
     end)
   end
@@ -410,7 +412,7 @@ defmodule Beaver.MLIR.Conversion.Plan do
 
   defp callback_version(opts), do: Keyword.get(opts, :version, :unversioned)
 
-  defp populate_or_destroy!(entries, ctx, target, converter, patterns, timeout) do
+  defp populate_or_destroy!(entries, ctx, target, converter, patterns, timeout, register) do
     has_type_conversions =
       Enum.any?(entries, &(elem(&1, 0) in [:add_conversion, :add_1_to_n_conversion, :add_conversion_map]))
 
@@ -425,7 +427,8 @@ defmodule Beaver.MLIR.Conversion.Plan do
       converter: converter,
       program_converter: if(has_type_conversions, do: converter, else: nil),
       patterns: patterns,
-      timeout: timeout
+      timeout: timeout,
+      register: register
     }
 
     Enum.each(entries, &populate_entry(&1, resources))
@@ -439,18 +442,18 @@ defmodule Beaver.MLIR.Conversion.Plan do
        when kind in [:add_legal_op, :add_illegal_op, :add_legal_dialect, :add_illegal_dialect],
        do: apply(ConversionTarget, kind, [target, name])
 
-  defp populate_entry({kind, name, callback, _opts}, %{target: target})
+  defp populate_entry({kind, name, callback, _opts}, %{target: target, register: register})
        when kind in [:add_dynamically_legal_op, :add_dynamically_legal_dialect, :mark_recursively_legal],
-       do: apply(ConversionTarget, kind, [target, name, callback])
+       do: ConversionTarget.add_slot(target, kind, name, if(callback, do: register.(callback)))
 
-  defp populate_entry({:mark_unknown_dynamically_legal, callback, _opts}, %{target: target}),
-    do: ConversionTarget.mark_unknown_dynamically_legal(target, callback)
+  defp populate_entry({:mark_unknown_dynamically_legal, callback, _opts}, %{target: target, register: register}),
+    do: ConversionTarget.mark_unknown_dynamically_legal_slot(target, register.(callback))
 
-  defp populate_entry({kind, callback, _opts}, %{converter: converter}) when kind in ~w(
+  defp populate_entry({kind, callback, _opts}, %{converter: converter, register: register}) when kind in ~w(
          add_conversion add_1_to_n_conversion add_source_materialization add_target_materialization
          add_1_to_n_target_materialization
        )a,
-    do: apply(TypeConverter, kind, [converter, callback])
+    do: TypeConverter.add_slot(converter, kind, register.(callback))
 
   defp populate_entry({:add_conversion_map, sources, target}, resources),
     do: populate_entry({:add_conversion_map, sources, target, []}, resources)
@@ -482,7 +485,7 @@ defmodule Beaver.MLIR.Conversion.Plan do
         do: fn op, adaptor, rw -> callback.(op, adaptor, rw, resources.converter) end,
         else: callback
 
-    MLIR.ConversionPattern.add(resources.patterns, root_name, resources.converter, wrapped, opts)
+    MLIR.ConversionPattern.add_slot(resources.patterns, root_name, resources.converter, resources.register.(wrapped), opts)
   end
 
   defp populate_entry({:add_pattern, descriptor, _opts}, resources),

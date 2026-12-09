@@ -58,6 +58,25 @@ defmodule Beaver.MLIR.ConversionTarget do
     target
   end
 
+  @doc false
+  def add_slot(%__MODULE__{} = target, :add_dynamically_legal_op, name, {:beaver_cb_slot, _} = slot),
+    do: add_dynamic(target, name, slot, :beaver_raw_conversion_target_add_dynamic_op)
+
+  def add_slot(%__MODULE__{} = target, :add_dynamically_legal_dialect, name, {:beaver_cb_slot, _} = slot),
+    do: add_dynamic(target, name, slot, :beaver_raw_conversion_target_add_dynamic_dialect)
+
+  def add_slot(%__MODULE__{} = target, :mark_recursively_legal, name, nil),
+    do: add_dynamic(target, name, nil, :beaver_raw_conversion_target_mark_recursively_legal)
+
+  def add_slot(%__MODULE__{} = target, :mark_recursively_legal, name, {:beaver_cb_slot, _} = slot),
+    do: add_dynamic(target, name, slot, :beaver_raw_conversion_target_mark_recursively_legal)
+
+  @doc false
+  def mark_unknown_dynamically_legal_slot(%__MODULE__{} = target, {:beaver_cb_slot, _} = slot) do
+    :ok = CAPI.beaver_raw_conversion_target_mark_unknown_dynamic(target.registration, slot, target.timeout_ms)
+    target
+  end
+
   @spec destroy(t()) :: :ok
   def destroy(%__MODULE__{registration: registration}), do: CAPI.beaver_raw_conversion_target_destroy(registration)
   @spec with(Context.t(), keyword(), (t() -> result)) :: result when result: var

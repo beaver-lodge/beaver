@@ -159,9 +159,21 @@ pub const resourceSlots = blk: {
     tuple = tuple ++ &reply_token_slots;
     break :blk tuple;
 };
+pub fn openKindFast(env: beam.env, comptime k: type) void {
+    const has_custom_dtor = comptime (@typeInfo(k.T) == .@"struct" and @hasDecl(k.T, "destroy"));
+    inline for (k.slots, 0..) |slot, idx| {
+        slot.t.* = if (idx == 0 and has_custom_dtor)
+            beam.open_resource_type(env, slot.name.ptr, slot.dtor)
+        else
+            kinda.nifApi("enif_open_resource_type")(env, null, slot.name.ptr, null, e.ERL_NIF_RT_CREATE | e.ERL_NIF_RT_TAKEOVER, null);
+    }
+    if (comptime @typeInfo(k.T) == .@"struct" and @hasDecl(k.T, "resource_type")) {
+        k.T.resource_type = k.resource.t;
+    }
+}
 pub fn open_all(env: beam.env) void {
     inline for (allKinds) |k| {
-        k.open_all(env);
+        openKindFast(env, k);
     }
     inline for (kindAliases) |pair| {
         kinda.aliasKind(pair[0], pair[1]);

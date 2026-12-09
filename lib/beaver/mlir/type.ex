@@ -13,9 +13,10 @@ defmodule Beaver.MLIR.Type do
 
   def get(string, opts \\ []) when is_binary(string) do
     Deferred.from_opts(opts, fn ctx ->
-      t = mlirTypeParseGet(ctx, StringRef.create(string))
-      if MLIR.null?(t), do: raise("fail to parse type: #{string}")
-      t
+      case CAPI.beaver_raw_type_parse(ctx.ref, string) do
+        nil -> raise "fail to parse type: #{string}"
+        t -> t
+      end
     end)
   end
 
@@ -235,4 +236,38 @@ defmodule Beaver.MLIR.Type do
 
   def llvm_pointer(opts \\ []),
     do: Deferred.from_opts(opts, fn ctx -> CAPI.mlirLLVMPointerTypeGet(ctx, opts[:address_space] || 0) end)
+
+  @doc "Returns the `MLIR.Dialect` owning `type`."
+  @spec dialect(t()) :: MLIR.Dialect.t()
+  def dialect(%__MODULE__{} = type), do: mlirTypeGetDialect(type)
+
+  @doc "Returns the dialect namespace string of `type` (e.g. `\"builtin\"`, `\"llvm\"`, or a custom Slang dialect)."
+  @spec dialect_namespace(t()) :: String.t()
+  def dialect_namespace(%__MODULE__{} = type), do: type |> dialect() |> MLIR.Dialect.namespace()
+
+  @doc "Returns `true` if `type` is a dynamic type with the given dialect namespace and definition name."
+  @spec dynamic_named?(t(), String.t(), String.t()) :: boolean()
+  def dynamic_named?(%__MODULE__{ref: ref}, dialect_ns, name)
+      when is_binary(dialect_ns) and is_binary(name),
+      do: CAPI.beaver_raw_type_is_dynamic_named(ref, dialect_ns, name)
+
+  @doc "Returns the dynamic type definition name of `type` if it is a dynamic type, or `nil` otherwise."
+  @spec dynamic_name(t()) :: String.t() | nil
+  def dynamic_name(%__MODULE__{} = type) do
+    if dynamic?(type), do: type |> mlirDynamicTypeGetTypeDef() |> mlirDynamicTypeDefinitionGetName() |> to_string()
+  end
+
+  @doc "Returns the `index`-th parameter attribute of a dynamic type."
+  @spec dynamic_param(t(), non_neg_integer()) :: MLIR.Attribute.t()
+  def dynamic_param(%__MODULE__{} = type, index) when is_integer(index) and index >= 0,
+    do: mlirDynamicTypeGetParam(type, index)
+
+  @doc "Returns all parameter attributes of a dynamic type as a list."
+  @spec dynamic_params(t()) :: [MLIR.Attribute.t()]
+  def dynamic_params(%__MODULE__{} = type) do
+    case mlirDynamicTypeGetNumParams(type) |> Native.to_term() do
+      0 -> []
+      n -> for i <- 0..(n - 1), do: dynamic_param(type, i)
+    end
+  end
 end

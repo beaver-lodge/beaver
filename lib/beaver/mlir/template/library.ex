@@ -25,15 +25,24 @@ defmodule Beaver.MLIR.Template.Library do
         unquote(__MODULE__).fetch({__MODULE__, kind}, revision, fn -> apply(__MODULE__, :"#{kind}_source", []) end)
       end
 
-      def declaration_signatures,
-        do: Map.filter(library(:inline).signatures, fn {name, _} -> unquote(signatures).(name) end)
+      def declaration_signatures do
+        Enum.reduce(unquote(Keyword.keys(libraries)), %{}, fn kind, acc ->
+          Map.merge(acc, library(kind).signatures)
+        end)
+        |> Map.filter(fn {name, _} -> unquote(signatures).(name) end)
+      end
 
       def with_declarations(source),
         do: unquote(__MODULE__).with_declarations(%{signatures: declaration_signatures()}, source)
 
       def ensure_declarations!(module) do
         symbols = Enum.filter(Beaver.MLIR.SymbolTable.referenced_symbols(module), unquote(signatures))
-        unquote(__MODULE__).declare!(library(:inline), module, symbols: symbols, visibility: :private)
+
+        for kind <- unquote(Keyword.keys(libraries)) do
+          unquote(__MODULE__).declare!(library(kind), module, symbols: symbols, visibility: :private)
+        end
+
+        module
       end
 
       unquote_splicing(

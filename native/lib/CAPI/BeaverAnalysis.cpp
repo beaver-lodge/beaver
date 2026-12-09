@@ -62,22 +62,46 @@ struct CFGLoopInvariantCodeMotion : PassWrapper<CFGLoopInvariantCodeMotion, Oper
         if (CFGLoop *parent = loop->getParentLoop()) parent->addBasicBlockToLoop(preheader, loops);
         dominance.invalidate();
       }
+      SmallVector<Block *, 4> latches;
+      for (Block *pred : header->getPredecessors())
+        if (loop->contains(pred)) latches.push_back(pred);
+      if (latches.empty()) continue;
+
+      auto guaranteedToExecute = [&](Block *block) {
+        if (block == header) return true;
+        if (loop->getBlocks().size() > 128) return false;
+        return llvm::all_of(latches, [&](Block *latch) { return dominance.dominates(block, latch); });
+      };
+
       SmallVector<Operation *, 32> queue;
       DenseSet<Operation *> queued;
-      for (Block *block : loop->getBlocks())
+      for (Block *block : loop->getBlocks()) {
+        if (!guaranteedToExecute(block)) continue;
         for (Operation &op : *block)
           if (queued.insert(&op).second) queue.push_back(&op);
+      }
       for (size_t idx = 0; idx < queue.size(); ++idx) {
         Operation *op = queue[idx];
         queued.erase(op);
-        if (!loop->contains(op->getBlock()) || op->getNumRegions() || op->hasTrait<OpTrait::IsTerminator>() || !isPure(op))
+        if (isa<arith::ConstantOp, LLVM::ConstantOp, LLVM::ZeroOp, LLVM::UndefOp, LLVM::PoisonOp,
+                LLVM::AddressOfOp, LLVM::PtrToIntOp>(op))
+          continue;
+        if (auto gep = dyn_cast<LLVM::GEPOp>(op)) {
+          if (gep.getDynamicIndices().empty()) continue;
+        }
+        bool hoistable = isPure(op);
+        if (!hoistable) {
+          if (auto loadOp = dyn_cast<LLVM::LoadOp>(op)) hoistable = loadOp.getInvariant();
+        }
+        if (!loop->contains(op->getBlock()) || op->getNumRegions() || op->hasTrait<OpTrait::IsTerminator>() || !hoistable)
           continue;
         if (!llvm::all_of(op->getOperands(), [&](Value v) {
               return !loop->contains(v.getParentBlock()) && dominance.dominates(v, preheader->getTerminator());
             })) continue;
         op->moveBefore(preheader->getTerminator());
         for (Operation *user : op->getUsers())
-          if (loop->contains(user->getBlock()) && queued.insert(user).second) queue.push_back(user);
+          if (loop->contains(user->getBlock()) && guaranteedToExecute(user->getBlock()) && queued.insert(user).second)
+            queue.push_back(user);
       }
     }
   }
@@ -655,5 +679,58 @@ extern "C" MLIR_CAPI_EXPORTED bool beaverLowerResumableCFG(
   }
   cf::SwitchOp::create(entryBuilder, funcLoc, stateValue, originalEntry, ValueRange{},
                        caseValues, resumeBlocks, caseOperands);
+  return true;
+}
+extern "C" MLIR_CAPI_EXPORTED bool beaverFindNonDominatingUses(
+    MlirOperation funcOp, BeaverNonDomUseCallback callback, void *data) {
+  Operation *func = unwrap(funcOp);
+  if (!func || !callback || func->getNumRegions() == 0 || func->getRegion(0).empty()) return false;
+  DominanceInfo dom(func);
+  Region &region = func->getRegion(0);
+  SmallVector<Block *, 32> stack{&region.front()};
+  DenseSet<Block *> seen;
+  SmallVector<Block *, 32> order;
+  while (!stack.empty()) {
+    Block *b = stack.pop_back_val();
+    if (!seen.insert(b).second) continue;
+    order.push_back(b);
+    if (Operation *term = b->getTerminator()) {
+      auto succs = term->getSuccessors();
+      for (unsigned i = succs.size(); i > 0; --i) stack.push_back(succs[i - 1]);
+    }
+  }
+  for (Block *b : order) {
+    for (Operation &op : *b) {
+      for (OpOperand &operand : op.getOpOperands()) {
+        Value v = operand.get();
+        if (!dom.dominates(v, &op)) {
+          callback(wrap(v), wrap(&op), static_cast<uint64_t>(operand.getOperandNumber()), data);
+        }
+      }
+    }
+  }
+  return true;
+}
+extern "C" MLIR_CAPI_EXPORTED bool beaverBatchLiveOut(
+    MlirOperation funcOp, const MlirBlock *blocks, size_t numBlocks,
+    const MlirValue *values, size_t numValues, BeaverLiveOutCallback callback, void *data) {
+  Operation *func = unwrap(funcOp);
+  if (!func || !callback) return false;
+  if (numBlocks == 0 || numValues == 0) return true;
+  Liveness liveness(func);
+  DenseMap<Value, uint64_t> valueIdx;
+  valueIdx.reserve(numValues * 2);
+  for (size_t i = 0; i < numValues; ++i) {
+    if (values[i].ptr) valueIdx.try_emplace(unwrap(values[i]), static_cast<uint64_t>(i));
+  }
+  for (size_t bi = 0; bi < numBlocks; ++bi) {
+    if (!blocks[bi].ptr) continue;
+    const LivenessBlockInfo *info = liveness.getLiveness(unwrap(blocks[bi]));
+    if (!info) continue;
+    for (Value v : info->out()) {
+      auto it = valueIdx.find(v);
+      if (it != valueIdx.end()) callback(static_cast<uint64_t>(bi), it->second, data);
+    }
+  }
   return true;
 }

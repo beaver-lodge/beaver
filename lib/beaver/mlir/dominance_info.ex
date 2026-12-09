@@ -68,6 +68,29 @@ for {module, prefix, verb} <- [
       @spec reachable_from_entry?(t(), Block.t()) :: boolean()
       def reachable_from_entry?(%__MODULE__{} = info, %Block{} = block),
         do: CAPI.mlirDominanceInfoIsReachableFromEntry(info, block) |> Native.to_term()
+
+      @doc "Returns `[{value, op, operand_index}]` for every operand in reachable blocks not dominated by its definition."
+      @spec non_dominating_uses(Operation.t()) :: [{Value.t(), Operation.t(), non_neg_integer()}]
+      def non_dominating_uses(%Operation{} = func) do
+        CAPI.beaver_raw_find_non_dominating_uses(func.ref)
+        |> Enum.map(fn {v, op, i} -> {Native.check!(v), Native.check!(op), i} end)
+      end
+
+      @doc "Returns for each block in `blocks` the subset of `values` that are live-out of that block (in `values` order)."
+      @spec batch_live_out(Operation.t(), [Block.t()], [Value.t()]) :: [[Value.t()]]
+      def batch_live_out(%Operation{} = func, blocks, values) when is_list(blocks) and is_list(values) do
+        if blocks == [] or values == [] do
+          List.duplicate([], length(blocks))
+        else
+          vals = List.to_tuple(values)
+          pairs = CAPI.beaver_raw_batch_live_out(func.ref, Enum.map(blocks, & &1.ref), Enum.map(values, & &1.ref))
+          by_block = Enum.group_by(pairs, &elem(&1, 0), &elem(&1, 1))
+
+          for bi <- 0..(length(blocks) - 1) do
+            by_block |> Map.get(bi, []) |> Enum.sort() |> Enum.map(&elem(vals, &1))
+          end
+        end
+      end
     end
   end
 end

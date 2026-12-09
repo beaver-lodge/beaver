@@ -92,7 +92,7 @@ defmodule Beaver.Pattern.PDL.Pipeline do
     {selected, declarations} = selection!(module, refs, runtime, ns, layers, opts, policy)
     active? = active?(refs, layers, policy)
     {module, refs, changed?} = if active?, do: specialize(rules, templates, module, refs), else: {module, refs, false}
-    imports = imports(refs, layers, selected, runtime, policy)
+    imports = imports(refs, layers, selected, runtime, policy, templates)
     if imports != [], do: templates.import_inline!(module, symbols: imports)
 
     if selected != [] do
@@ -127,12 +127,16 @@ defmodule Beaver.Pattern.PDL.Pipeline do
       Enum.any?(layers, &(&1 in policy[:specialize_layers])) and
         Enum.any?(refs, &String.starts_with?(&1, policy[:prefix]))
 
-  defp imports(refs, layers, selected, runtime, policy) do
+  defp imports(refs, layers, selected, runtime, policy, templates) do
+    inline_ok? =
+      if function_exported?(templates, :inline_symbol?, 1),
+        do: &templates.inline_symbol?/1,
+        else: &(String.starts_with?(&1, policy[:prefix]) and &1 not in policy[:reserved])
+
     imports =
       for ref <- refs,
           policy[:import_layer] in layers,
-          String.starts_with?(ref, policy[:prefix]),
-          ref not in policy[:reserved],
+          inline_ok?.(ref),
           do: ref
 
     imports ++ for(f <- selected, symbol = runtime.value_symbol(f), symbol in refs, do: symbol)

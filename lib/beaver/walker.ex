@@ -266,41 +266,56 @@ defmodule Beaver.Walker do
   """
   @spec find_ops(Module.t() | Operation.t() | Region.t() | Block.t(), op_matcher(), keyword()) :: [Operation.t()]
   def find_ops(root, matcher \\ :all, opts \\ []) when is_list(opts) do
-    predicate = build_op_predicate!(matcher)
     exclude_root = Keyword.get(opts, :exclude_root, false)
+    nested = Keyword.get(opts, :nested, true)
     container = extract_container(root)
 
-    children =
-      case container do
-        %Operation{} = op when exclude_root -> Enum.to_list(regions(op))
-        node -> [node]
-      end
+    case native_find_matcher(matcher) do
+      {:native, names} ->
+        {kind, ref} =
+          case container do
+            %Operation{ref: r} -> {:operation, r}
+            %Region{ref: r} -> {:region, r}
+            %Block{ref: r} -> {:block, r}
+          end
 
-    collect_ops(children, [], predicate) |> Enum.reverse()
+        CAPI.beaver_raw_find_ops(kind, ref, names, exclude_root, nested)
+
+      {:predicate, predicate} ->
+        children =
+          case container do
+            %Operation{} = op when exclude_root -> Enum.to_list(regions(op))
+            node -> [node]
+          end
+
+        collect_ops(children, [], predicate, nested) |> Enum.reverse()
+    end
   end
 
-  defp build_op_predicate!(:all), do: fn _op -> true end
-  defp build_op_predicate!(fun) when is_function(fun, 1), do: fn op -> if(fun.(op), do: true, else: false) end
-  defp build_op_predicate!(names) when is_binary(names) or is_atom(names), do: build_op_predicate!([names])
+  defp native_find_matcher(:all), do: {:native, :all}
+  defp native_find_matcher(name) when is_binary(name), do: {:native, [name]}
+  defp native_find_matcher(name) when is_atom(name), do: {:native, [Atom.to_string(name)]}
 
-  defp build_op_predicate!(names) when is_list(names) or is_struct(names, MapSet) do
-    names = MapSet.new(names, &to_string/1)
-    fn op -> MapSet.member?(names, Operation.name(op)) end
-  end
+  defp native_find_matcher(names) when is_list(names) or is_struct(names, MapSet),
+    do: {:native, Enum.map(names, &to_string/1)}
 
-  defp build_op_predicate!(other),
+  defp native_find_matcher(fun) when is_function(fun, 1),
+    do: {:predicate, fn op -> if(fun.(op), do: true, else: false) end}
+
+  defp native_find_matcher(other),
     do: raise(ArgumentError, "invalid Walker.find_ops matcher: #{inspect(other)}")
 
-  defp collect_ops(nodes, acc, predicate) do
+  defp collect_ops(nodes, acc, predicate, nested) do
     Enum.reduce(nodes, acc, fn
       %Operation{} = node, acc ->
-        collect_ops(regions(node), if(predicate.(node), do: [node | acc], else: acc), predicate)
+        acc = if predicate.(node), do: [node | acc], else: acc
+        if nested, do: collect_ops(regions(node), acc, predicate, true), else: acc
 
       %Region{} = node, acc ->
-        collect_ops(blocks(node), acc, predicate)
+        collect_ops(blocks(node), acc, predicate, nested)
 
       %Block{} = node, acc ->
-        collect_ops(operations(node), acc, predicate)
+        collect_ops(Block.operations_list(node), acc, predicate, nested)
     end)
   end
 

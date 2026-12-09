@@ -10,7 +10,7 @@ defmodule Beaver.MLIR.Block do
     loc = if is_struct(type, Deferred) and is_nil(loc), do: default_loc, else: Deferred.resolve(loc, ctx)
 
     type =
-      if is_binary(type), do: CAPI.mlirTypeParseGet(ctx, MLIR.StringRef.create(type)), else: Deferred.resolve(type, ctx)
+      if is_binary(type), do: Type.get(type, ctx: ctx), else: Deferred.resolve(type, ctx)
 
     CAPI.mlirBlockAddArgument(block, type, loc)
   end
@@ -72,14 +72,23 @@ defmodule Beaver.MLIR.Block do
   def get_arg!(%__MODULE__{} = block, index), do: CAPI.mlirBlockGetArgument(block, index)
   @doc "Returns all block arguments as a list of `MLIR.Value` handles."
   @spec arguments(t()) :: [MLIR.Value.t()]
-  def arguments(%__MODULE__{} = block), do: Beaver.Walker.arguments(block) |> Enum.to_list()
+  def arguments(%__MODULE__{ref: ref}), do: CAPI.beaver_raw_block_args(ref)
+  @doc "Returns all operations inside `block` as a list."
+  @spec operations_list(t()) :: [MLIR.Operation.t()]
+  def operations_list(%__MODULE__{ref: ref}), do: CAPI.beaver_raw_block_ops(ref)
   @doc "Returns an enumerable of operations inside `block`."
   @spec operations(t()) :: Enumerable.t()
   def operations(%__MODULE__{} = block), do: Beaver.Walker.operations(block)
 
+  @doc "Returns the block's first operation, or nil if empty."
+  @spec first_operation(t()) :: MLIR.Operation.t() | nil
+  def first_operation(%__MODULE__{ref: ref}), do: CAPI.beaver_raw_block_first_op(ref)
+
+  @doc "Returns the block's terminator, or nil if absent."
+  @spec terminator(t()) :: MLIR.Operation.t() | nil
+  def terminator(%__MODULE__{ref: ref}), do: CAPI.beaver_raw_block_terminator(ref)
+
   for {name, suffix, type, doc} <- [
-        {:first_operation, "FirstOperation", MLIR.Operation, "first operation, or nil if empty"},
-        {:terminator, "Terminator", MLIR.Operation, "terminator, or nil if absent"},
         {:parent_operation, "ParentOperation", MLIR.Operation, "parent operation, or nil if detached"},
         {:parent_region, "ParentRegion", MLIR.Region, "parent region, or nil if detached"}
       ] do
@@ -114,7 +123,90 @@ defmodule Beaver.MLIR.Block do
 
   @doc "Returns `true` if two `MLIR.Block` handles refer to the same underlying block."
   @spec equal?(t(), t()) :: boolean()
-  def equal?(%__MODULE__{} = a, %__MODULE__{} = b), do: CAPI.mlirBlockEqual(a, b) |> Native.to_term()
+  def equal?(%__MODULE__{ref: a}, %__MODULE__{ref: b}), do: CAPI.beaver_raw_entity_equal(:block, a, b)
   defdelegate destroy(blk), to: CAPI, as: :mlirBlockDestroy
   defdelegate append(blk, op), to: CAPI, as: :mlirBlockAppendOwnedOperation
+
+  @doc "Inserts owned operation `op` into `block` immediately before `ref_op` (or at the start if `ref_op` is `nil`), returning `op`."
+  @spec insert_before(t(), MLIR.Operation.t() | nil, MLIR.Operation.t()) :: MLIR.Operation.t()
+  def insert_before(%__MODULE__{} = block, nil, %MLIR.Operation{} = op) do
+    case first_operation(block) do
+      nil -> append(block, op)
+      first -> CAPI.mlirBlockInsertOwnedOperationBefore(block, first, op)
+    end
+
+    op
+  end
+
+  def insert_before(%__MODULE__{} = block, %MLIR.Operation{} = ref_op, %MLIR.Operation{} = op) do
+    CAPI.mlirBlockInsertOwnedOperationBefore(block, ref_op, op)
+    op
+  end
+
+  @doc "Inserts owned operation `op` at the beginning of `block`, returning `op`."
+  @spec prepend(t(), MLIR.Operation.t()) :: MLIR.Operation.t()
+  def prepend(%__MODULE__{} = block, %MLIR.Operation{} = op), do: insert_before(block, nil, op)
+
+  @doc "Erases the block argument at `index`, returning `block`."
+  @spec erase_argument(t(), non_neg_integer()) :: t()
+  def erase_argument(%__MODULE__{} = block, index) when is_integer(index) and index >= 0 do
+    CAPI.mlirBlockEraseArgument(block, index)
+    block
+  end
+
+  @doc "Erases block arguments at `indices` (safely in descending order), returning `block`."
+  @spec erase_arguments(t(), Enumerable.t()) :: t()
+  def erase_arguments(%__MODULE__{} = block, indices) do
+    indices
+    |> Enum.uniq()
+    |> Enum.sort(:desc)
+    |> Enum.each(&CAPI.mlirBlockEraseArgument(block, &1))
+
+    block
+  end
+
+  @doc "Erases all block arguments from `block`, returning `block`."
+  @spec clear_arguments(t()) :: t()
+  def clear_arguments(%__MODULE__{} = block) do
+    count = length(arguments(block))
+    if count > 0, do: erase_arguments(block, 0..(count - 1))
+    block
+  end
+
+  @doc "Returns the number of CFG predecessors branching to `block`."
+  @spec num_predecessors(t()) :: non_neg_integer()
+  def num_predecessors(%__MODULE__{} = block), do: CAPI.mlirBlockGetNumPredecessors(block) |> Native.to_term()
+
+  @doc "Returns the `index`-th CFG predecessor block of `block`."
+  @spec predecessor(t(), non_neg_integer()) :: t()
+  def predecessor(%__MODULE__{} = block, index) when is_integer(index) and index >= 0,
+    do: CAPI.mlirBlockGetPredecessor(block, index)
+
+  @doc "Returns all CFG predecessor blocks of `block` as a list."
+  @spec predecessors(t()) :: [t()]
+  def predecessors(%__MODULE__{} = block) do
+    case num_predecessors(block) do
+      0 -> []
+      n -> for i <- 0..(n - 1), do: predecessor(block, i)
+    end
+  end
+
+  @doc "Detaches `block` from its parent region without destroying it, returning `block`."
+  @spec detach(t()) :: t()
+  def detach(%__MODULE__{} = block) do
+    CAPI.mlirBlockDetach(block)
+    block
+  end
+
+  @doc "Inserts detached `new_block` into `ref_block`'s parent region immediately after `ref_block`, returning `new_block`."
+  @spec insert_after(t(), t()) :: t()
+  def insert_after(%__MODULE__{} = ref_block, %__MODULE__{} = new_block),
+    do: MLIR.Region.insert_after(parent_region(ref_block), ref_block, new_block)
+
+  @doc "Detaches `block` and moves it immediately after `ref_block` in `ref_block`'s parent region, returning `block`."
+  @spec move_after(t(), t()) :: t()
+  def move_after(%__MODULE__{} = block, %__MODULE__{} = ref_block) do
+    block |> detach()
+    insert_after(ref_block, block)
+  end
 end

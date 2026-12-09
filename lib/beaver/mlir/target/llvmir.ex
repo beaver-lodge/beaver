@@ -3,7 +3,7 @@ defmodule Beaver.MLIR.Target.LLVMIR do
   alias Beaver.{Composer, MLIR, Native, Slang, Walker}
   alias MLIR.{CAPI, Context, Diagnostic, Module, Operation}
   import Bitwise
-  @compile_keys ~w(triple cpu features opt_level pic format)a
+  @compile_keys ~w(triple cpu features opt_level ir_opt_level machine_opt_level pass_pipeline inliner_threshold merge_functions call_graph_profile slp_vectorization loop_vectorization pic format)a
   @native_metrics %{translate_ns: 0, opt_ns: 0, codegen_ns: 0}
   @unit_metrics Map.merge(@native_metrics, %{emit_ns: 0, lower_ns: 0})
   @spec translate(Module.t()) :: {:ok, binary()} | {:error, MLIR.diagnostics()}
@@ -69,10 +69,26 @@ defmodule Beaver.MLIR.Target.LLVMIR do
         "#{k}=#{if v == "", do: host[k], else: v}\n"
       end
 
+    ir_opt = Keyword.get(opts, :ir_opt_level, Keyword.get(opts, :opt_level, 2))
+    cg_opt = Keyword.get(opts, :machine_opt_level, Keyword.get(opts, :opt_level, 2))
+    pipeline = Keyword.get(opts, :pass_pipeline, "")
+    inliner = Keyword.get(opts, :inliner_threshold, -1)
+    merge_fns = Keyword.get(opts, :merge_functions, false)
+    cg_prof = Keyword.get(opts, :call_graph_profile, false)
+    slp_vec = Keyword.get(opts, :slp_vectorization, true)
+    loop_vec = Keyword.get(opts, :loop_vectorization, true)
+
+    extra =
+      if ir_opt == cg_opt and pipeline == "" and inliner == -1 and not merge_fns and not cg_prof and slp_vec and loop_vec do
+        "opt=#{ir_opt}\n"
+      else
+        "opt=#{ir_opt}\ncg_opt=#{cg_opt}\npipeline=#{pipeline}\ninliner=#{inliner}\nmerge=#{merge_fns}\ncgp=#{cg_prof}\nslp=#{slp_vec}\nloopv=#{loop_vec}\n"
+      end
+
     IO.iodata_to_binary(
       target ++
         [
-          "opt=#{Keyword.get(opts, :opt_level, 2)}\npic=#{Keyword.get(opts, :pic, true)}\nformat=#{Keyword.get(opts, :format, :object)}\n"
+          "#{extra}pic=#{Keyword.get(opts, :pic, true)}\nformat=#{Keyword.get(opts, :format, :object)}\n"
         ]
     )
   end
@@ -81,10 +97,21 @@ defmodule Beaver.MLIR.Target.LLVMIR do
   @spec compile_object(Module.t() | Operation.t() | binary(), keyword()) ::
           {:ok, binary()} | {:ok, binary(), map()} | {:error, binary()}
   def compile_object(source, opts \\ []) do
-    {triple, cpu, features, level, flags, metrics?} = compile_options!(opts)
+    {triple, cpu, features, ir_level, cg_level, pipeline, inliner, flags, metrics?} = compile_options!(opts)
     {module, ir} = compile_source!(source)
 
-    case CAPI.beaver_raw_compile_to_object(module, ir, triple, cpu, features, level, flags) do
+    case CAPI.beaver_raw_compile_to_object(
+           module,
+           ir,
+           triple,
+           cpu,
+           features,
+           ir_level,
+           cg_level,
+           pipeline,
+           inliner,
+           flags
+         ) do
       {:ok, bytes, {translate, optimize, codegen}} ->
         metrics = %{translate_ns: translate, opt_ns: optimize, codegen_ns: codegen}
         if metrics?, do: {:ok, bytes, metrics}, else: {:ok, bytes}
@@ -98,6 +125,215 @@ defmodule Beaver.MLIR.Target.LLVMIR do
   @spec compile_object!(Module.t() | Operation.t() | binary(), keyword()) :: binary()
   def compile_object!(source, opts \\ []),
     do: unwrap!(compile_object(source, Keyword.delete(opts, :return_metrics)), "compile to object")
+
+  @doc """
+  Links a list of LLVM IR or bitcode modules into one LLVM module in-process (`LLVMLinkModules2`),
+  optionally internalizes all definitions not listed in `:exports`, runs whole-program LLVM IPO passes,
+  and emits an object (or `:assembly` / `:llvm_ir` / `:bitcode`).
+  """
+  @spec link_and_compile_object([binary()], keyword()) ::
+          {:ok, binary()} | {:ok, binary(), map()} | {:error, binary()}
+  def link_and_compile_object(modules, opts \\ []) when is_list(modules) do
+    unless modules != [] and Enum.all?(modules, &is_binary/1),
+      do: raise(ArgumentError, "link_and_compile_object requires a non-empty list of LLVM IR/bitcode binaries")
+
+    exports = opts |> Keyword.get(:exports, []) |> Enum.map(&to_string/1)
+    {triple, cpu, features, ir_level, cg_level, pipeline, inliner, flags, metrics?} = compile_options!(opts)
+
+    case CAPI.beaver_raw_link_to_object(
+           modules,
+           exports,
+           triple,
+           cpu,
+           features,
+           ir_level,
+           cg_level,
+           pipeline,
+           inliner,
+           flags
+         ) do
+      {:ok, bytes, {link_ns, optimize, codegen}} ->
+        metrics = %{link_ns: link_ns, translate_ns: link_ns, opt_ns: optimize, codegen_ns: codegen}
+        if metrics?, do: {:ok, bytes, metrics}, else: {:ok, bytes}
+
+      error ->
+        error
+    end
+  end
+
+  @doc "Links and compiles LLVM modules, raising on failure."
+  @spec link_and_compile_object!([binary()], keyword()) :: binary()
+  def link_and_compile_object!(modules, opts \\ []),
+    do: unwrap!(link_and_compile_object(modules, Keyword.delete(opts, :return_metrics)), "link and compile to object")
+
+  @doc """
+  Compiles MLIR or LLVM IR/bitcode to `N` linkable object binaries using LLVM whole-module
+  optimization followed by Mojo-style LPT-scheduled parallel split-module code generation (each
+  worker runs with its own `LLVMContext`, `TargetMachine`, and 16 MB stack).
+
+  Extra options:
+  - `:partitions` - number of object partitions (default: `Beaver.Parallel.default_concurrency(opts)`).
+  - `:max_concurrency` / `:max_threads` - bounded parallel codegen workers.
+  """
+  @spec compile_objects(Module.t() | Operation.t() | binary(), keyword()) ::
+          {:ok, [binary()]} | {:ok, [binary()], map()} | {:error, binary()}
+  def compile_objects(source, opts \\ []) do
+    {triple, cpu, features, ir_level, cg_level, pipeline, inliner, flags, metrics?} = compile_options!(opts)
+    {partitions, threads} = parallel_codegen_options!(opts)
+    {module, ir} = compile_source!(source)
+
+    case CAPI.beaver_raw_compile_to_objects(
+           module,
+           ir,
+           triple,
+           cpu,
+           features,
+           ir_level,
+           cg_level,
+           pipeline,
+           inliner,
+           flags,
+           partitions,
+           threads
+         ) do
+      {:ok, objects, {translate, optimize, split, codegen}} ->
+        metrics = %{
+          translate_ns: translate,
+          opt_ns: optimize,
+          split_ns: split,
+          codegen_ns: codegen,
+          partitions: length(objects)
+        }
+
+        if metrics?, do: {:ok, objects, metrics}, else: {:ok, objects}
+
+      error ->
+        error
+    end
+  end
+
+  @doc "Compiles MLIR or LLVM IR/bitcode to parallel object partitions, raising on failure."
+  @spec compile_objects!(Module.t() | Operation.t() | binary(), keyword()) :: [binary()]
+  def compile_objects!(source, opts \\ []),
+    do: unwrap!(compile_objects(source, Keyword.delete(opts, :return_metrics)), "compile to parallel objects")
+
+  @doc """
+  Full-LTO link + whole-program LLVM IPO/O3 + parallel split-module object codegen.
+
+  Links all input LLVM IR/bitcode modules, internalizes definitions not listed in `:exports`, runs
+  the whole-program LLVM optimization pipeline, uniquely suffixes internal symbols to prevent
+  cross-module collisions, splits the optimized module into balanced partitions, and emits each
+  partition's `.o` concurrently on isolated `(LLVMContext, TargetMachine)` workers.
+  """
+  @spec link_and_compile_objects([binary()], keyword()) ::
+          {:ok, [binary()]} | {:ok, [binary()], map()} | {:error, binary()}
+  def link_and_compile_objects(modules, opts \\ []) when is_list(modules) do
+    unless modules != [] and Enum.all?(modules, &is_binary/1),
+      do: raise(ArgumentError, "link_and_compile_objects requires a non-empty list of LLVM IR/bitcode binaries")
+
+    exports = opts |> Keyword.get(:exports, []) |> Enum.map(&to_string/1)
+    {triple, cpu, features, ir_level, cg_level, pipeline, inliner, flags, metrics?} = compile_options!(opts)
+    {partitions, threads} = parallel_codegen_options!(opts)
+
+    case CAPI.beaver_raw_link_to_objects(
+           modules,
+           exports,
+           triple,
+           cpu,
+           features,
+           ir_level,
+           cg_level,
+           pipeline,
+           inliner,
+           flags,
+           partitions,
+           threads
+         ) do
+      {:ok, objects, {link_ns, optimize, split, codegen}} ->
+        metrics = %{
+          link_ns: link_ns,
+          translate_ns: link_ns,
+          opt_ns: optimize,
+          split_ns: split,
+          codegen_ns: codegen,
+          partitions: length(objects)
+        }
+
+        if metrics?, do: {:ok, objects, metrics}, else: {:ok, objects}
+
+      error ->
+        error
+    end
+  end
+
+  @doc "Full-LTO link and parallel split-module object compilation, raising on failure."
+  @spec link_and_compile_objects!([binary()], keyword()) :: [binary()]
+  def link_and_compile_objects!(modules, opts \\ []),
+    do: unwrap!(link_and_compile_objects(modules, Keyword.delete(opts, :return_metrics)), "link and compile to parallel objects")
+
+  @doc """
+  Mojo-style MLIR LLVM-dialect parallel module compilation: splits `module` into up to `:partitions`
+  balanced MLIR slices via `MLIR.Module.split/3`, then translates each slice to LLVM IR, optimizes,
+  and emits its object file concurrently on isolated `(LLVMContext, TargetMachine)` workers.
+
+  Note: MLIR-to-LLVM translation accesses the shared `MLIRContext` read-only, so `module`'s context
+  should have `thread_safe: true` (the default for `MLIR.Context.create/1`).
+  """
+  @spec compile_module_parallel(Module.t() | Operation.t(), keyword()) ::
+          {:ok, [binary()]} | {:ok, [binary()], map()} | {:error, binary()}
+  def compile_module_parallel(module_or_op, opts \\ []) do
+    op = Operation.from_module(module_or_op)
+    ctx = MLIR.context(op)
+    Context.register_translations(ctx)
+    {partitions, threads} = parallel_codegen_options!(opts)
+    split_opts = Keyword.take(opts, [:unique_suffix])
+    compile_opts = opts |> Keyword.take(@compile_keys) |> Keyword.put(:return_metrics, true)
+    metrics? = Keyword.get(opts, :return_metrics, false)
+
+    {slices, split_ns} = measure(fn -> Module.split(op, partitions, split_opts) end)
+
+    try do
+      result =
+        Beaver.Parallel.map(
+          slices,
+          fn slice ->
+            case compile_object(slice, compile_opts) do
+              {:ok, bytes, metrics} -> {:ok, {bytes, metrics}}
+              {:error, _} = err -> err
+            end
+          end,
+          max_concurrency: threads,
+          tagged: true
+        )
+
+      case result do
+        {:ok, pairs} ->
+          objects = Enum.map(pairs, &elem(&1, 0))
+
+          agg =
+            Enum.reduce(pairs, %{translate_ns: 0, opt_ns: 0, codegen_ns: 0}, fn {_, m}, acc ->
+              %{
+                translate_ns: acc.translate_ns + m.translate_ns,
+                opt_ns: acc.opt_ns + m.opt_ns,
+                codegen_ns: acc.codegen_ns + m.codegen_ns
+              }
+            end)
+            |> Map.merge(%{split_ns: split_ns, partitions: length(objects)})
+
+          if metrics?, do: {:ok, objects, agg}, else: {:ok, objects}
+
+        {:error, reason} ->
+          {:error, reason}
+      end
+    after
+      Enum.each(slices, &Module.destroy/1)
+    end
+  end
+
+  @doc "Parallel MLIR-dialect split and object compilation, raising on failure."
+  @spec compile_module_parallel!(Module.t() | Operation.t(), keyword()) :: [binary()]
+  def compile_module_parallel!(module_or_op, opts \\ []),
+    do: unwrap!(compile_module_parallel(module_or_op, Keyword.delete(opts, :return_metrics)), "compile module in parallel")
 
   @doc "Compiles textual LLVM IR to NVPTX assembly in-process."
   @spec compile_to_ptx(binary(), keyword()) :: {:ok, binary()} | {:error, binary()}
@@ -160,6 +396,7 @@ defmodule Beaver.MLIR.Target.LLVMIR do
   @spec compile_units!([map() | tuple()], keyword()) :: [map()]
   def compile_units!(units, opts \\ []), do: unwrap!(compile_units(units, opts), "compile units", true)
   defp unit!({id, key, source}), do: unit!(%{id: id, key: key, source: source})
+  defp unit!({id, key, source, weight}) when is_number(weight), do: unit!(%{id: id, key: key, source: source, weight: weight})
 
   defp unit!(%{id: id, key: key, source: source} = unit) do
     key = to_string(key)
@@ -169,13 +406,20 @@ defmodule Beaver.MLIR.Target.LLVMIR do
 
     metadata = Map.get(unit, :metadata, %{})
     unless is_map(metadata), do: raise(ArgumentError, "unit :metadata must be a map")
-    %{id: id, key: key, source: source, metadata: metadata}
+    weight = Map.get(unit, :weight, 0)
+    unless is_number(weight), do: raise(ArgumentError, "unit :weight must be a number")
+    %{id: id, key: key, source: source, metadata: metadata, weight: weight}
   end
 
   defp unit!(other), do: raise(ArgumentError, "invalid compilation unit specification: #{inspect(other)}")
 
   defp compile_unit(unit, opts) do
-    ext = if opts[:format] == :assembly, do: ".s", else: ".o"
+    ext = case opts[:format] do
+      :assembly -> ".s"
+      :llvm_ir -> ".ll"
+      :bitcode -> ".bc"
+      _ -> ".o"
+    end
     dir = if opts[:cache_dir], do: Path.join([opts[:cache_dir], "objects", unit.key])
     path = if dir, do: Path.join(dir, unit.key <> ext)
     manifest = if dir, do: Path.join(dir, "manifest.json")
@@ -292,8 +536,12 @@ defmodule Beaver.MLIR.Target.LLVMIR do
       end
 
     case Keyword.get(opts, :passes, []) do
-      [] -> module
-      passes -> Enum.reduce(passes, Composer.new(module), &Composer.append(&2, &1)) |> Composer.run!()
+      [] ->
+        module
+
+      passes ->
+        pass_opts = Keyword.get(opts, :pass_opts, [])
+        Enum.reduce(passes, Composer.new(module), &Composer.append(&2, &1)) |> Composer.run!(pass_opts)
     end
   end
 
@@ -363,19 +611,39 @@ defmodule Beaver.MLIR.Target.LLVMIR do
   defp compile_options!(opts) do
     [triple, cpu, features] = Enum.map(~w(triple cpu features)a, &Keyword.get(opts, &1, ""))
     level = Keyword.get(opts, :opt_level, 2)
+    ir_level = Keyword.get(opts, :ir_opt_level, level)
+    cg_level = Keyword.get(opts, :machine_opt_level, level)
+    pipeline = Keyword.get(opts, :pass_pipeline, "")
+    inliner = Keyword.get(opts, :inliner_threshold, -1)
     pic = Keyword.get(opts, :pic, true)
+    merge_fns = Keyword.get(opts, :merge_functions, false)
+    cg_prof = Keyword.get(opts, :call_graph_profile, false)
+    slp_vec = Keyword.get(opts, :slp_vectorization, true)
+    loop_vec = Keyword.get(opts, :loop_vectorization, true)
 
-    unless Enum.all?([triple, cpu, features], &is_binary/1),
-      do: raise(ArgumentError, ":triple, :cpu, and :features must be strings")
+    unless Enum.all?([triple, cpu, features, pipeline], &is_binary/1),
+      do: raise(ArgumentError, ":triple, :cpu, :features, and :pass_pipeline must be strings")
 
-    unless level in 0..3 and is_boolean(pic), do: raise(ArgumentError, "invalid :opt_level or :pic option")
+    unless ir_level in 0..3 and cg_level in 0..3 and is_boolean(pic) and is_integer(inliner) and
+             is_boolean(merge_fns) and is_boolean(cg_prof) and is_boolean(slp_vec) and is_boolean(loop_vec),
+           do: raise(ArgumentError, "invalid :opt_level, :pic, or pass-builder option")
+
     format = Keyword.get(opts, :format, :object)
 
-    unless format in [:object, :assembly],
-      do: raise(ArgumentError, ":format must be :object or :assembly, got: #{inspect(format)}")
+    unless format in [:object, :assembly, :llvm_ir, :bitcode],
+      do: raise(ArgumentError, ":format must be :object, :assembly, :llvm_ir, or :bitcode, got: #{inspect(format)}")
 
-    {triple, cpu, features, level, if(pic, do: 1, else: 0) ||| if(format == :assembly, do: 2, else: 0),
-     opts[:return_metrics]}
+    flags =
+      if(pic, do: 1, else: 0) |||
+        if(format == :assembly, do: 2, else: 0) |||
+        if(format == :llvm_ir, do: 4, else: 0) |||
+        if(merge_fns, do: 8, else: 0) |||
+        if(cg_prof, do: 16, else: 0) |||
+        if(format == :bitcode, do: 32, else: 0) |||
+        if(not slp_vec, do: 64, else: 0) |||
+        if(not loop_vec, do: 128, else: 0)
+
+    {triple, cpu, features, ir_level, cg_level, pipeline, inliner, flags, opts[:return_metrics]}
   end
 
   defp compile_source!(%Module{} = module), do: compile_source!(Operation.from_module(module))
@@ -416,16 +684,35 @@ defmodule Beaver.MLIR.Target.LLVMIR do
         do: attr |> MLIR.to_string() |> String.trim("\"")
   end
 
+  defp parallel_codegen_options!(opts) do
+    threads = Keyword.get(opts, :max_threads) || Beaver.Parallel.default_concurrency(opts)
+
+    unless is_integer(threads) and threads > 0,
+      do: raise(ArgumentError, ":max_threads must be a positive integer, got: #{inspect(threads)}")
+
+    partitions =
+      case Keyword.get(opts, :partitions, :auto) do
+        :auto -> threads
+        n when is_integer(n) and n > 0 -> n
+        other -> raise ArgumentError, ":partitions must be :auto or a positive integer, got: #{inspect(other)}"
+      end
+
+    {partitions, threads}
+  end
+
   defp concurrent(items, fun, opts) do
-    Task.async_stream(items, fun,
-      max_concurrency: Keyword.get(opts, :max_concurrency, System.schedulers_online()),
-      timeout: :infinity
+    weight_fn =
+      cond do
+        is_function(opts[:weight], 1) -> opts[:weight]
+        Enum.any?(items, &(is_map(&1) and Map.get(&1, :weight, 0) > 0)) -> &Map.get(&1, :weight, 0)
+        true -> nil
+      end
+
+    Beaver.Parallel.map(items, fun,
+      max_concurrency: Beaver.Parallel.default_concurrency(opts),
+      weight: weight_fn,
+      tagged: true
     )
-    |> Stream.map(fn
-      {:ok, result} -> result
-      {:exit, reason} -> {:error, reason}
-    end)
-    |> gather()
   end
 
   defp gather(results) do

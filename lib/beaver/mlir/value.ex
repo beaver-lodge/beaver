@@ -9,23 +9,75 @@ defmodule Beaver.MLIR.Value do
   alias Beaver.MLIR
   alias Kinda.CallbackRuntime
   use Kinda.ResourceKind, raw_module: Beaver.MLIR.CAPI.Raw, codec: Native
-  def argument?(%__MODULE__{} = value), do: CAPI.mlirValueIsABlockArgument(value) |> Native.to_term()
+  def argument?(%__MODULE__{ref: ref}), do: CAPI.beaver_raw_value_is_argument(ref)
   @doc "Returns whether the value is an operation result."
-  def result?(%__MODULE__{} = value), do: CAPI.mlirValueIsAOpResult(value) |> Native.to_term()
+  def result?(%__MODULE__{ref: ref}), do: CAPI.beaver_raw_value_is_result(ref)
   @doc "Returns the defining operation, or an error for a block argument."
-  def owner(%__MODULE__{} = value),
-    do: if(result?(value), do: {:ok, CAPI.mlirOpResultGetOwner(value)}, else: {:error, "not a result"})
-
-  @doc "Returns the defining operation; raises for a block argument."
-  def owner!(value) do
-    case owner(value) do
-      {:ok, op} -> op
-      {:error, msg} -> raise ArgumentError, msg
+  def owner(%__MODULE__{ref: ref}) do
+    case CAPI.beaver_raw_value_owner(ref) do
+      nil -> {:error, "not a result"}
+      op -> {:ok, op}
     end
   end
 
+  @doc "Returns the defining operation; raises for a block argument."
+  def owner!(%__MODULE__{ref: ref}) do
+    case CAPI.beaver_raw_value_owner(ref) do
+      nil -> raise ArgumentError, "not a result"
+      op -> op
+    end
+  end
+
+  @doc "Returns the owning block of a block argument, or `{:error, reason}` for an operation result."
+  @spec owner_block(t()) :: {:ok, MLIR.Block.t()} | {:error, String.t()}
+  def owner_block(%__MODULE__{ref: ref}) do
+    case CAPI.beaver_raw_value_owner_block(ref) do
+      nil -> {:error, "not a block argument"}
+      blk -> {:ok, blk}
+    end
+  end
+
+  @doc "Returns the owning block of a block argument; raises for an operation result."
+  @spec owner_block!(t()) :: MLIR.Block.t()
+  def owner_block!(%__MODULE__{ref: ref}) do
+    case CAPI.beaver_raw_value_owner_block(ref) do
+      nil -> raise ArgumentError, "not a block argument"
+      blk -> blk
+    end
+  end
+
+  @doc "Returns the block where `value` is defined (owner block for block arguments, or parent block of defining op for results)."
+  @spec parent_block(t()) :: MLIR.Block.t() | nil
+  def parent_block(%__MODULE__{ref: ref}), do: CAPI.beaver_raw_value_parent_block(ref)
+
+  @doc "Returns the printed type string of `value` via a fast native path."
+  @spec type_string(t()) :: String.t()
+  def type_string(%__MODULE__{ref: ref}), do: CAPI.beaver_raw_value_type_string(ref)
+
+  @doc "Returns all operand uses of `value` as a list."
+  @spec uses_list(t()) :: [MLIR.OpOperand.t()]
+  def uses_list(%__MODULE__{ref: ref}), do: CAPI.beaver_raw_value_uses(ref)
+
+  @doc "Returns `true` if `value` has at least one use."
+  @spec has_uses?(t()) :: boolean()
+  def has_uses?(%__MODULE__{ref: ref}), do: CAPI.beaver_raw_value_has_uses(ref)
+
   @doc "Returns the value's type."
   defdelegate type(value), to: CAPI, as: :mlirValueGetType
+
+  @doc "Updates `value`'s type in place (resolving string or deferred types) and returns `value`."
+  @spec set_type(t(), MLIR.Type.t() | String.t() | Beaver.Deferred.t()) :: t()
+  def set_type(%__MODULE__{} = value, type) do
+    resolved =
+      case type do
+        %MLIR.Type{} = t -> t
+        s when is_binary(s) -> MLIR.Type.get(s, ctx: MLIR.context(value))
+        other -> Beaver.Deferred.resolve(other, MLIR.context(value))
+      end
+
+    :ok = CAPI.mlirValueSetType(value, resolved)
+    value
+  end
   @doc "Returns the source location carried by this value."
   defdelegate location(value), to: CAPI, as: :mlirValueGetLocation
 
