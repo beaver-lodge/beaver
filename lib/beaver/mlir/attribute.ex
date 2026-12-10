@@ -205,6 +205,7 @@ defmodule Beaver.MLIR.Attribute do
 
   def string(str, opts),
     do: Deferred.from_opts(opts, &mlirStringAttrGet(&1, StringRef.create(str)))
+
   def type(%Deferred{} = type), do: Deferred.defer(&type(Deferred.resolve(type, &1)))
   def type(%Type{} = t), do: mlirTypeAttrGet(t)
 

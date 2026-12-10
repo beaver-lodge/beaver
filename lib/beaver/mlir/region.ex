@@ -38,6 +38,7 @@ defmodule Beaver.MLIR.Region do
     CAPI.beaverRegionEraseUnreachableBlocks(region)
     region
   end
+
   @doc "Returns the first block in `region`, or `nil` if the region is empty."
   @spec first_block(t()) :: MLIR.Block.t() | nil
   def first_block(%__MODULE__{} = region) do

@@ -77,24 +77,37 @@ defmodule Beaver.MLIR.IRBatch.Expressions do
 
   def load_ptr(ptr, type, attrs \\ []), do: val("llvm.load", [ptr], type, attrs)
   def load(base, index, type), do: val("llvm.load", [gep(base, index, type)], type)
-  def load_unaligned(base, index, type, align \\ 1), do: val("llvm.load", [gep(base, index, type)], type, alignment: {:i64, align})
-  def struct_load(base, struct_type, index, type, attrs \\ []), do: load_ptr(struct_gep(base, struct_type, index), type, attrs)
+
+  def load_unaligned(base, index, type, align \\ 1),
+    do: val("llvm.load", [gep(base, index, type)], type, alignment: {:i64, align})
+
+  def struct_load(base, struct_type, index, type, attrs \\ []),
+    do: load_ptr(struct_gep(base, struct_type, index), type, attrs)
+
   def store(b, ptr, value), do: B.operation(b, "llvm.store", [value, ptr], [], [], nil)
   def store_ptr(b, ptr, value, attrs \\ []), do: B.operation(b, "llvm.store", [value, ptr], [], attrs, nil)
-  def struct_store(b, base, struct_type, index, value, attrs \\ []), do: store_ptr(b, struct_gep(base, struct_type, index), value, attrs)
+
+  def struct_store(b, base, struct_type, index, value, attrs \\ []),
+    do: store_ptr(b, struct_gep(base, struct_type, index), value, attrs)
+
   def global_addr(symbol), do: val("llvm.mlir.addressof", [], :ptr, global_name: {:symbol, symbol})
   def null_ptr, do: val("llvm.mlir.zero", [], :ptr)
   def intr(name, args, type, attrs \\ []), do: val("llvm.intr." <> name, args, type, attrs)
   def ctlz_i64(x), do: intr("ctlz", [x], :i64, is_zero_poison: {:i1, 0})
   def expect_i1(cond_val, expected), do: intr("expect", [cond_val, int(expected, :i1)], :i1)
   def memcpy(b, dst, src, len), do: B.operation(b, "llvm.intr.memcpy", [dst, src, len], [], [isVolatile: {:i1, 0}], nil)
-  def cold_attrs, do: ["llvm.linkage": {:parse, "#llvm.linkage<internal>"}, "llvm.passthrough": {:parse, ~s(["noinline", "cold"])}]
-  def noinline_attrs, do: ["llvm.linkage": {:parse, "#llvm.linkage<internal>"}, "llvm.passthrough": {:parse, ~s(["noinline"])}]
+
+  def cold_attrs,
+    do: ["llvm.linkage": {:parse, "#llvm.linkage<internal>"}, "llvm.passthrough": {:parse, ~s(["noinline", "cold"])}]
+
+  def noinline_attrs,
+    do: ["llvm.linkage": {:parse, "#llvm.linkage<internal>"}, "llvm.passthrough": {:parse, ~s(["noinline"])}]
 
   def mem_read_attrs,
     do: [
       "llvm.memory_effects":
-        {:parse, "#llvm.memory_effects<other = read, argMem = read, inaccessibleMem = read, errnoMem = read, targetMem0 = read, targetMem1 = read>"}
+        {:parse,
+         "#llvm.memory_effects<other = read, argMem = read, inaccessibleMem = read, errnoMem = read, targetMem0 = read, targetMem1 = read>"}
     ]
 
   def ret(b, values) do

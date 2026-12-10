@@ -389,6 +389,7 @@ defmodule Beaver.MLIR.Operation do
     MLIR.Region.erase_unreachable_blocks(region(op, region_index))
     op
   end
+
   @doc "Returns the types of all SSA results produced by `op`."
   @spec result_types(t()) :: [MLIR.Type.t()]
   def result_types(%__MODULE__{} = op), do: op |> results_list() |> Enum.map(&MLIR.Value.type/1)

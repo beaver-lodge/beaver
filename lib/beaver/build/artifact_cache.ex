@@ -16,6 +16,7 @@ defmodule Beaver.Build.ArtifactCache do
   end
 
   def digest(bytes), do: :crypto.hash(:sha256, bytes) |> Base.encode16(case: :lower)
+
   @doc """
   Maps JSON inputs through a revisioned analysis cache and returns `{values, newly_built_count}`.
 

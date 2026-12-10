@@ -1,7 +1,21 @@
 defmodule Beaver.CAPIWrappersTest do
   use ExUnit.Case, async: true
   alias Beaver.{Composer, MLIR}
-  alias Beaver.MLIR.{Attribute, Block, Context, Dialect, IRRewriter, Module, Operation, Pass, Region, RewriterBase, Type, Value}
+
+  alias Beaver.MLIR.{
+    Attribute,
+    Block,
+    Context,
+    Dialect,
+    IRRewriter,
+    Module,
+    Operation,
+    Pass,
+    Region,
+    RewriterBase,
+    Type,
+    Value
+  }
 
   @cfg_mlir """
   module {

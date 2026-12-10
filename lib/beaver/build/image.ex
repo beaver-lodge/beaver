@@ -13,21 +13,47 @@ defmodule Beaver.Build.Image do
 
   defp read(source, opts, policy) do
     programs = policy.prepare.(source)
-    backend = opts |> Keyword.get(:backend, :llvm) |> to_string() |> String.downcase()
-    unless backend in ~w(llvm interp), do: raise(ArgumentError, "unsupported image backend: #{backend}")
-    cache = opts[:cache_dir] || System.get_env(policy.cache_env) || Path.expand("tmp/image-cache")
-    compiler = opts[:compiler_id] || policy.compiler_id.(opts[:profile] || :balanced)
-    analysis_id = if f = policy[:analysis_id], do: f.(opts[:profile] || :balanced), else: compiler
+    backend = resolve_backend!(opts)
+    cache = resolve_dir(opts[:cache_dir], policy.cache_env, Path.expand("tmp/image-cache"))
+    profile = opts[:profile] || :balanced
+    compiler = opts[:compiler_id] || policy.compiler_id.(profile)
+    analysis_id = resolve_analysis_id(policy, profile, compiler)
     source_digest = ArtifactCache.digest(JSON.encode!(programs))
-    metadata = if is_function(policy.metadata, 1), do: policy.metadata.(programs), else: policy.metadata.()
+    metadata = resolve_metadata(policy.metadata, programs)
     key = ArtifactCache.digest(JSON.encode!([metadata["version"], source_digest, compiler, backend]))
-    directory = Path.join([cache, "images", key])
-    bundle = ArtifactCache.bundle(directory, policy.manifest, policy.checksum)
-    native_cache = opts[:native_cache_dir] || System.get_env(policy.native_cache_env) || Path.join(cache, "native")
+    bundle = ArtifactCache.bundle(Path.join([cache, "images", key]), policy.manifest, policy.checksum)
+    native_cache = resolve_dir(opts[:native_cache_dir], policy.native_cache_env, Path.join(cache, "native"))
     caches = %{analysis_cache: Path.join(cache, "analysis"), native_cache: native_cache}
-    identity = %{programs: programs, backend: backend, compiler: compiler, analysis_id: analysis_id, source: source_digest, key: key}
+
+    identity = %{
+      programs: programs,
+      backend: backend,
+      compiler: compiler,
+      analysis_id: analysis_id,
+      source: source_digest,
+      key: key
+    }
+
     bundle |> Map.merge(caches) |> Map.merge(identity) |> Map.put(:metadata, metadata)
   end
+
+  defp resolve_backend!(opts) do
+    backend = opts |> Keyword.get(:backend, :llvm) |> to_string() |> String.downcase()
+    unless backend in ~w(llvm interp), do: raise(ArgumentError, "unsupported image backend: #{backend}")
+    backend
+  end
+
+  defp resolve_dir(explicit, env_var, default), do: explicit || System.get_env(env_var) || default
+
+  defp resolve_analysis_id(policy, profile, compiler) do
+    case policy[:analysis_id] do
+      nil -> compiler
+      fun -> fun.(profile)
+    end
+  end
+
+  defp resolve_metadata(fun, programs) when is_function(fun, 1), do: fun.(programs)
+  defp resolve_metadata(fun, _programs), do: fun.()
 
   defp analyze(%{cached: cached}, _, _) when not is_nil(cached), do: %{programs: cached["programs"], count: 0}
 

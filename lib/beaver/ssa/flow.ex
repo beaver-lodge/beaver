@@ -188,37 +188,68 @@ defmodule Beaver.SSA.Flow do
   end
 
   defp safepoints(bt, bc, wl, lv, schema, fields, block_work, opts) do
-    ki = fields.block[:instructions]
-    target = fields.edge[:target]
-    exit = fields.block[:exit]
-    pre_poll = Keyword.get(opts, :pre_poll)
-    reset_exit = Keyword.get(opts, :reset_exit_distance)
     m0 = fn i, {o, l} -> zmap(~w(block offset live poll), [i, o, Enum.sort(l), false]) end
     e2 = fn i, ps, {e, p, c} -> {[c | e], Enum.reverse(rows(ps, &m0.(i, &1))) ++ p, c + length(ps)} end
     {er, pr, pn} = Enum.reduce(0..(bc - 1)//1, {[], [], 0}, &e2.(&1, elem(wl.(&1, lv), 1), &2))
     {es, et, p0} = {Enum.reverse(er), List.to_tuple(Enum.reverse(er)), :array.from_list(Enum.reverse(pr))}
-    {sp, mx} = {&as(&1, &2, %{ag(&1, &2) | "poll" => true}), &as(&1, &2, max(ag(&1, &2), &3))}
-    bs = for(i <- 0..(bc - 1)//1, e <- schema.edges(elem(bt, i)[exit]), e[target] <= i, do: elem(et, e[target]))
-    {m1, pa} = {&if(&1 > &2, do: mx.(&3, &1, &4), else: &3), Enum.reduce((pn > 0 && [0 | bs]) || [], p0, &sp.(&2, &1))}
-
-    me = fn b, k, m, c ->
-      nc = if reset_exit && reset_exit.(b[exit]), do: 0, else: c
-      Enum.reduce(schema.edges(b[exit]), m, &m1.(elem(et, &1[target]), k, &2, nc))
-    end
-
-    p2 = fn k, a, m, b, p, c -> {as(a, k, p), (p["offset"] < length(b[ki]) && mx.(m, k + 1, c)) || me.(b, k, m, c)} end
-
-    pd = fn k, {a, m} ->
-      d = ag(m, k)
-      p = ag(a, k)
-      b = elem(bt, p["block"])
-      force? = d >= block_work or (not p["poll"] and pre_poll != nil and pre_poll.(k, p, b, d, a))
-      a = if force?, do: sp.(a, k), else: a
-      p = ag(a, k)
-      p2.(k, a, m, b, p, if(p["poll"], do: 1, else: d + 1))
-    end
-
-    ps = Enum.reduce(0..(pn - 1)//1, {pa, an(pn, 0)}, pd) |> elem(0) |> :array.to_list()
+    pa = seed_polls(bt, bc, et, pn, p0, schema, fields)
+    ps = propagate_safepoints(bt, et, pn, pa, schema, fields, block_work, opts)
     {es, ps}
   end
+
+  defp seed_polls(_bt, _bc, _et, 0, p0, _schema, _fields), do: p0
+
+  defp seed_polls(bt, bc, et, _pn, p0, schema, fields) do
+    target = fields.edge[:target]
+    exit_key = fields.block[:exit]
+    bs = for(i <- 0..(bc - 1)//1, e <- schema.edges(elem(bt, i)[exit_key]), e[target] <= i, do: elem(et, e[target]))
+    Enum.reduce([0 | bs], p0, &mark_poll(&2, &1))
+  end
+
+  defp propagate_safepoints(bt, et, pn, pa, schema, fields, block_work, opts) do
+    ctx = %{
+      bt: bt,
+      et: et,
+      schema: schema,
+      ki: fields.block[:instructions],
+      target: fields.edge[:target],
+      exit: fields.block[:exit],
+      block_work: block_work,
+      pre_poll: Keyword.get(opts, :pre_poll),
+      reset_exit: Keyword.get(opts, :reset_exit_distance)
+    }
+
+    Enum.reduce(0..(pn - 1)//1, {pa, an(pn, 0)}, &step_safepoint(&1, &2, ctx))
+    |> elem(0)
+    |> :array.to_list()
+  end
+
+  defp step_safepoint(k, {a, m}, ctx) do
+    d = ag(m, k)
+    p = ag(a, k)
+    b = elem(ctx.bt, p["block"])
+    a = if should_force_poll?(k, p, b, d, a, ctx), do: mark_poll(a, k), else: a
+    p = ag(a, k)
+    c = if p["poll"], do: 1, else: d + 1
+    next_m = advance_distance(k, m, b, p, c, ctx)
+    {as(a, k, p), next_m}
+  end
+
+  defp should_force_poll?(k, p, b, d, a, %{block_work: bw, pre_poll: pre_poll}) do
+    d >= bw or (not p["poll"] and pre_poll != nil and pre_poll.(k, p, b, d, a))
+  end
+
+  defp advance_distance(k, m, b, p, c, ctx) do
+    if p["offset"] < length(b[ctx.ki]) do
+      bump_dist(m, k + 1, c)
+    else
+      nc = if ctx.reset_exit && ctx.reset_exit.(b[ctx.exit]), do: 0, else: c
+      Enum.reduce(ctx.schema.edges(b[ctx.exit]), m, &propagate_edge(elem(ctx.et, &1[ctx.target]), k, &2, nc))
+    end
+  end
+
+  defp mark_poll(a, idx), do: as(a, idx, %{ag(a, idx) | "poll" => true})
+  defp bump_dist(m, idx, val), do: as(m, idx, max(ag(m, idx), val))
+  defp propagate_edge(dst, k, m, nc) when dst > k, do: bump_dist(m, dst, nc)
+  defp propagate_edge(_dst, _k, m, _nc), do: m
 end

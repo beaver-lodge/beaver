@@ -7,6 +7,7 @@ defmodule Beaver.Build.Compiler do
   alias Beaver.{Composer, MLIR}
   alias Beaver.Build.ArtifactCache
   alias Beaver.MLIR.{ExecutionEngine, Target.LLVMIR, Template}
+
   @object_options ~w(triple cpu features opt_level ir_opt_level machine_opt_level pass_pipeline inliner_threshold merge_functions call_graph_profile slp_vectorization loop_vectorization pic format)a
   @aot_options [:functions, :cache_dir, :max_concurrency | @object_options]
   @metrics ~w(emit lower translate parse opt codegen)a
@@ -168,8 +169,16 @@ defmodule Beaver.Build.Compiler do
             end
 
           partitions = resolve_lto_partitions(merged_opts, max_conc)
-          lto_key = key.({:lto_v2, symbol, program_digest, partitions, LLVMIR.target_descriptor(Keyword.take(merged_opts, @object_options))})
-          {lto_unit, lto_paths} = link_lto_units!(link_units, lto_key, exports, cache, config, merged_opts, partitions, max_conc)
+
+          lto_key =
+            key.(
+              {:lto_v2, symbol, program_digest, partitions,
+               LLVMIR.target_descriptor(Keyword.take(merged_opts, @object_options))}
+            )
+
+          {lto_unit, lto_paths} =
+            link_lto_units!(link_units, lto_key, exports, cache, config, merged_opts, partitions, max_conc)
+
           {all_bc ++ [lto_unit], lto_paths}
 
         _ ->
@@ -178,7 +187,8 @@ defmodule Beaver.Build.Compiler do
           {compiled, compiled |> Enum.map(& &1.path) |> Enum.uniq()}
       end
 
-    build_program_report(config, functions, program_digest, symbol, compiler, profile, start, compiled, object_paths)
+    meta = %{digest: program_digest, symbol: symbol, compiler: compiler, profile: profile, start: start}
+    build_program_report(config, functions, meta, compiled, object_paths)
   end
 
   @doc """
@@ -192,83 +202,117 @@ defmodule Beaver.Build.Compiler do
     if whole_program != :lto or length(ssas) <= 1 do
       Enum.map(ssas, &compile_ssa_program!(config, &1, opts))
     else
-      start = now()
-      profile = opts[:profile] || config.default_profile
-      compiler = opts[:compiler_id] || compiler_identity(config, profile)
-      cache = opts[:cache_dir] || Path.expand("tmp/native-cache")
-      key = &sha256([compiler, :erlang.term_to_binary(&1)])
-      max_conc = Beaver.Parallel.default_concurrency(opts)
-      options = Keyword.put_new(opts, :max_concurrency, max_conc)
-      has_rt? = function_exported?(config.templates, :runtime_source, 0)
-      cfg_obj_opts = config |> Map.take(@object_options) |> Keyword.new()
-      merged_opts = Keyword.merge(cfg_obj_opts, options)
-      unit_opt = Keyword.get(opts, :unit_opt_level, Map.get(config, :unit_opt_level, 1))
+      compile_lto_batch!(config, ssas, opts)
+    end
+  end
 
-      prep =
-        Enum.map(ssas, fn ssa ->
-          functions = Map.fetch!(ssa, "functions")
-          program_digest = sha256(:erlang.term_to_binary(ssa))
-          symbol = Template.check_ident!("#{config.symbol_prefix}#{program_digest}")
-          {units, exports} = build_lto_units(config, ssa, functions, symbol, key)
-          %{ssa: ssa, functions: functions, digest: program_digest, symbol: symbol, units: units, exports: exports}
-        end)
+  defp compile_lto_batch!(config, ssas, opts) do
+    start = now()
+    profile = opts[:profile] || config.default_profile
+    compiler = opts[:compiler_id] || compiler_identity(config, profile)
+    cache = opts[:cache_dir] || Path.expand("tmp/native-cache")
+    key = &sha256([compiler, :erlang.term_to_binary(&1)])
+    max_conc = Beaver.Parallel.default_concurrency(opts)
+    has_rt? = function_exported?(config.templates, :runtime_source, 0)
 
-      # Deduplicate bitcode units by cache key across all programs and schedule globally with LPT.
-      unique_units =
-        prep
-        |> Enum.flat_map(& &1.units)
-        |> Enum.uniq_by(&unit_key/1)
+    merged_opts =
+      config
+      |> Map.take(@object_options)
+      |> Keyword.new()
+      |> Keyword.merge(Keyword.put_new(opts, :max_concurrency, max_conc))
 
-      bc_opts =
-        unit_options(config, cache, merged_opts)
-        |> Keyword.merge(
-          format: :bitcode,
-          opt_level: unit_opt,
-          ir_opt_level: unit_opt,
-          machine_opt_level: 0,
-          slp_vectorization: false,
-          loop_vectorization: false,
-          import_runtime: not has_rt?
-        )
+    unit_opt = Keyword.get(opts, :unit_opt_level, Map.get(config, :unit_opt_level, 1))
+    prep = Enum.map(ssas, &prepare_lto_program(config, &1, key))
+    compiled_by_key = compile_unique_bc_units!(config, prep, cache, merged_opts, unit_opt, has_rt?)
+    rt_unit = if has_rt?, do: compile_runtime_bc!(config, cache, key, merged_opts)
+    {prog_conc, per_threads} = batch_concurrency(prep, max_conc)
+    partitions = resolve_lto_partitions(merged_opts, max_conc)
+    target_desc = LLVMIR.target_descriptor(Keyword.take(merged_opts, @object_options))
 
-      compiled_by_key =
-        unique_units
-        |> LLVMIR.compile_units!(bc_opts)
-        |> Map.new(&{&1.key, &1})
+    ctx = %{
+      config: config,
+      compiler: compiler,
+      profile: profile,
+      cache: cache,
+      key: key,
+      merged_opts: merged_opts,
+      compiled_by_key: compiled_by_key,
+      rt_unit: rt_unit,
+      partitions: partitions,
+      per_threads: per_threads,
+      target_desc: target_desc
+    }
 
-      rt_unit = if has_rt?, do: compile_runtime_bc!(config, cache, key, merged_opts)
-
-      # Schedule per-program LTO opt + parallel split codegen within the global max_conc budget.
-      # If one program dominates the batch (>= 50% of blocks), give every program the full
-      # Split-CodeGen thread budget sequentially so the heaviest program is never starved to 1 thread.
-      weights = Enum.map(prep, fn p -> Enum.reduce(p.functions, 0, &(&2 + length(&1["blocks"] || []))) end)
-      total_weight = max(1, Enum.sum(weights))
-      max_weight = Enum.max(weights, fn -> 0 end)
-      dominated? = max_weight * 2 >= total_weight
-      prog_conc = if dominated?, do: 1, else: min(length(prep), max_conc)
-      per_threads = max(1, div(max_conc, prog_conc))
-      partitions = resolve_lto_partitions(merged_opts, max_conc)
-      target_desc = LLVMIR.target_descriptor(Keyword.take(merged_opts, @object_options))
-
-      Beaver.Parallel.map!(
-        prep,
-        fn p ->
-          p_start = now()
-          p_bc = Enum.map(p.units, &Map.fetch!(compiled_by_key, unit_key(&1)))
-          link_units = if rt_unit, do: p_bc ++ [rt_unit], else: p_bc
-          lto_key = key.({:lto_v2, p.symbol, p.digest, partitions, target_desc})
-          {lto_unit, lto_paths} = link_lto_units!(link_units, lto_key, p.exports, cache, config, merged_opts, partitions, per_threads)
-          build_program_report(config, p.functions, p.digest, p.symbol, compiler, profile, p_start, link_units ++ [lto_unit], lto_paths)
-        end,
+    reports =
+      Beaver.Parallel.map!(prep, &link_batch_program!(&1, ctx),
         max_concurrency: prog_conc,
-        weight: fn p -> Enum.reduce(p.functions, 0, &(&2 + length(&1["blocks"] || []))) end,
+        weight: &program_block_weight/1,
         tagged: false
       )
-      |> then(fn reports ->
-        _ = elapsed(start)
-        reports
-      end)
-    end
+
+    _ = elapsed(start)
+    reports
+  end
+
+  defp prepare_lto_program(config, ssa, key) do
+    functions = Map.fetch!(ssa, "functions")
+    program_digest = sha256(:erlang.term_to_binary(ssa))
+    symbol = Template.check_ident!("#{config.symbol_prefix}#{program_digest}")
+    {units, exports} = build_lto_units(config, ssa, functions, symbol, key)
+    %{ssa: ssa, functions: functions, digest: program_digest, symbol: symbol, units: units, exports: exports}
+  end
+
+  defp compile_unique_bc_units!(config, prep, cache, merged_opts, unit_opt, has_rt?) do
+    unique_units = prep |> Enum.flat_map(& &1.units) |> Enum.uniq_by(&unit_key/1)
+
+    bc_opts =
+      unit_options(config, cache, merged_opts)
+      |> Keyword.merge(
+        format: :bitcode,
+        opt_level: unit_opt,
+        ir_opt_level: unit_opt,
+        machine_opt_level: 0,
+        slp_vectorization: false,
+        loop_vectorization: false,
+        import_runtime: not has_rt?
+      )
+
+    unique_units
+    |> LLVMIR.compile_units!(bc_opts)
+    |> Map.new(&{&1.key, &1})
+  end
+
+  defp batch_concurrency(prep, max_conc) do
+    weights = Enum.map(prep, &program_block_weight/1)
+    total_weight = max(1, Enum.sum(weights))
+    max_weight = Enum.max(weights, fn -> 0 end)
+    prog_conc = if max_weight * 2 >= total_weight, do: 1, else: min(length(prep), max_conc)
+    {prog_conc, max(1, div(max_conc, prog_conc))}
+  end
+
+  defp program_block_weight(%{functions: functions}),
+    do: Enum.reduce(functions, 0, &(&2 + length(&1["blocks"] || [])))
+
+  defp link_batch_program!(p, ctx) do
+    p_start = now()
+    p_bc = Enum.map(p.units, &Map.fetch!(ctx.compiled_by_key, unit_key(&1)))
+    link_units = if ctx.rt_unit, do: p_bc ++ [ctx.rt_unit], else: p_bc
+    lto_key = ctx.key.({:lto_v2, p.symbol, p.digest, ctx.partitions, ctx.target_desc})
+
+    {lto_unit, lto_paths} =
+      link_lto_units!(
+        link_units,
+        lto_key,
+        p.exports,
+        ctx.cache,
+        ctx.config,
+        ctx.merged_opts,
+        ctx.partitions,
+        ctx.per_threads
+      )
+
+    meta = %{digest: p.digest, symbol: p.symbol, compiler: ctx.compiler, profile: ctx.profile, start: p_start}
+    build_program_report(ctx.config, p.functions, meta, link_units ++ [lto_unit], lto_paths)
   end
 
   defp unit_key({_id, k, _src}), do: to_string(k)
@@ -301,14 +345,14 @@ defmodule Beaver.Build.Compiler do
     end
   end
 
-  defp build_program_report(config, functions, program_digest, symbol, compiler, profile, start, compiled, object_paths) do
+  defp build_program_report(config, functions, meta, compiled, object_paths) do
     %{
-      program: program_digest,
-      symbol: symbol,
-      compiler: compiler,
+      program: meta.digest,
+      symbol: meta.symbol,
+      compiler: meta.compiler,
       target: target_descriptor(),
-      profile: to_string(profile),
-      elapsed_ms: elapsed(start),
+      profile: to_string(meta.profile),
+      elapsed_ms: elapsed(meta.start),
       analysis:
         if(function_exported?(config.analysis, :compilation_summary, 1),
           do: Enum.map(functions, &{&1["identity"], config.analysis.compilation_summary(&1)}) |> Map.new(),
@@ -425,32 +469,30 @@ defmodule Beaver.Build.Compiler do
 
   defp read_cached_lto_parts(dir, manifest) do
     with {:ok, json} <- File.read(manifest),
-         {:ok, %{"parts" => [_ | _] = parts}} <- JSON.decode(json) do
-      Enum.reduce_while(parts, {:ok, [], 0}, fn
-        %{"file" => file, "sha256" => digest}, {:ok, paths, total} ->
-          path = Path.join(dir, file)
-
-          case File.read(path) do
-            {:ok, bytes} ->
-              if sha256(bytes) == digest,
-                do: {:cont, {:ok, [path | paths], total + byte_size(bytes)}},
-                else: {:halt, :miss}
-
-            _ ->
-              {:halt, :miss}
-          end
-
-        _, _ ->
-          {:halt, :miss}
-      end)
-      |> case do
-        {:ok, paths, total} -> {:ok, Enum.reverse(paths), total}
-        :miss -> :miss
-      end
+         {:ok, %{"parts" => [_ | _] = parts}} <- JSON.decode(json),
+         {:ok, paths, total} <- verify_cached_lto_parts(dir, parts) do
+      {:ok, Enum.reverse(paths), total}
     else
       _ -> :miss
     end
   end
+
+  defp verify_cached_lto_parts(dir, parts) do
+    Enum.reduce_while(parts, {:ok, [], 0}, &verify_cached_lto_part(dir, &1, &2))
+  end
+
+  defp verify_cached_lto_part(dir, %{"file" => file, "sha256" => digest}, {:ok, paths, total}) do
+    path = Path.join(dir, file)
+
+    with {:ok, bytes} <- File.read(path),
+         true <- sha256(bytes) == digest do
+      {:cont, {:ok, [path | paths], total + byte_size(bytes)}}
+    else
+      _ -> {:halt, :miss}
+    end
+  end
+
+  defp verify_cached_lto_part(_dir, _entry, _acc), do: {:halt, :miss}
 
   defp unit_report(unit, elapsed) do
     metrics = unit.metrics || %{}

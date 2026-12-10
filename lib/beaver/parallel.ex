@@ -86,54 +86,48 @@ defmodule Beaver.Parallel do
     timeout = Keyword.get(opts, :timeout, :infinity)
 
     cond do
-      list == [] ->
-        {:ok, []}
+      list == [] -> {:ok, []}
+      concurrency == 1 or match?([_], list) -> run_sequential(list, fun, tagged?)
+      true -> run_parallel(list, fun, concurrency, tagged?, weight_fn, timeout)
+    end
+  end
 
-      concurrency == 1 or match?([_], list) ->
-        run_sequential(list, fun, tagged?)
+  defp run_parallel(list, fun, concurrency, tagged?, weight_fn, timeout) do
+    scheduled = schedule_items(list, weight_fn)
+    worker = fn {item, idx} -> {idx, invoke_worker(item, fun, tagged?)} end
 
-      true ->
-        indexed = Enum.with_index(list)
+    scheduled
+    |> Task.async_stream(worker,
+      max_concurrency: min(concurrency, length(list)),
+      ordered: false,
+      timeout: timeout
+    )
+    |> collect_parallel_results()
+  end
 
-        scheduled =
-          if is_function(weight_fn, 1) do
-            Enum.sort_by(indexed, fn {item, idx} -> {-weight_fn.(item), idx} end)
-          else
-            indexed
-          end
+  defp schedule_items(list, weight_fn) when is_function(weight_fn, 1) do
+    list |> Enum.with_index() |> Enum.sort_by(fn {item, idx} -> {-weight_fn.(item), idx} end)
+  end
 
-        worker = fn {item, idx} ->
-          res =
-            try do
-              raw = fun.(item)
-              if tagged?, do: raw, else: {:ok, raw}
-            rescue
-              e -> {:error, {e, __STACKTRACE__}}
-            end
+  defp schedule_items(list, _weight_fn), do: Enum.with_index(list)
 
-          {idx, res}
-        end
+  defp invoke_worker(item, fun, tagged?) do
+    raw = fun.(item)
+    if tagged?, do: raw, else: {:ok, raw}
+  rescue
+    e -> {:error, {e, __STACKTRACE__}}
+  end
 
-        scheduled
-        |> Task.async_stream(worker, max_concurrency: min(concurrency, length(list)), ordered: false, timeout: timeout)
-        |> Enum.reduce_while({:ok, []}, fn
-          {:ok, {idx, {:ok, value}}}, {:ok, acc} ->
-            {:cont, {:ok, [{idx, value} | acc]}}
-
-          {:ok, {_idx, {:error, reason}}}, _acc ->
-            {:halt, {:error, reason}}
-
-          {:exit, reason}, _acc ->
-            {:halt, {:error, reason}}
-        end)
-        |> case do
-          {:ok, pairs} ->
-            ordered = pairs |> Enum.sort_by(&elem(&1, 0)) |> Enum.map(&elem(&1, 1))
-            {:ok, ordered}
-
-          {:error, _} = err ->
-            err
-        end
+  defp collect_parallel_results(stream) do
+    stream
+    |> Enum.reduce_while({:ok, []}, fn
+      {:ok, {idx, {:ok, value}}}, {:ok, acc} -> {:cont, {:ok, [{idx, value} | acc]}}
+      {:ok, {_idx, {:error, reason}}}, _acc -> {:halt, {:error, reason}}
+      {:exit, reason}, _acc -> {:halt, {:error, reason}}
+    end)
+    |> case do
+      {:ok, pairs} -> {:ok, pairs |> Enum.sort_by(&elem(&1, 0)) |> Enum.map(&elem(&1, 1))}
+      {:error, _} = err -> err
     end
   end
 

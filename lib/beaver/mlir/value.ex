@@ -78,6 +78,7 @@ defmodule Beaver.MLIR.Value do
     :ok = CAPI.mlirValueSetType(value, resolved)
     value
   end
+
   @doc "Returns the source location carried by this value."
   defdelegate location(value), to: CAPI, as: :mlirValueGetLocation
 

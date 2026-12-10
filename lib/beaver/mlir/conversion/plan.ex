@@ -258,14 +258,20 @@ defmodule Beaver.MLIR.Conversion.Plan do
       end
 
     MLIR.Conversion.Callbacks.with_callback_table(fn register ->
-      Native.with_resource(ConversionTarget.create(context, target_opts), &ConversionTarget.destroy/1, fn target ->
-        TypeConverter.with(target_opts, fn converter ->
-          patterns = RewritePatternSet.create(context)
-          populate_or_destroy!(plan.entries, context, target, converter, patterns, plan.timeout, register)
-          # Conversion owns the frozen set once submitted, including worker failure.
-          apply(MLIR.Conversion, function, [plan.mode, ir, target, patterns, opts])
-        end)
-      end)
+      Native.with_resource(
+        ConversionTarget.create(context, target_opts),
+        &ConversionTarget.destroy/1,
+        &execute_with_target(&1, plan, ir, context, target_opts, function, opts, register)
+      )
+    end)
+  end
+
+  defp execute_with_target(target, plan, ir, context, target_opts, function, opts, register) do
+    TypeConverter.with(target_opts, fn converter ->
+      patterns = RewritePatternSet.create(context)
+      populate_or_destroy!(plan.entries, context, target, converter, patterns, plan.timeout, register)
+      # Conversion owns the frozen set once submitted, including worker failure.
+      apply(MLIR.Conversion, function, [plan.mode, ir, target, patterns, opts])
     end)
   end
 
@@ -485,7 +491,13 @@ defmodule Beaver.MLIR.Conversion.Plan do
         do: fn op, adaptor, rw -> callback.(op, adaptor, rw, resources.converter) end,
         else: callback
 
-    MLIR.ConversionPattern.add_slot(resources.patterns, root_name, resources.converter, resources.register.(wrapped), opts)
+    MLIR.ConversionPattern.add_slot(
+      resources.patterns,
+      root_name,
+      resources.converter,
+      resources.register.(wrapped),
+      opts
+    )
   end
 
   defp populate_entry({:add_pattern, descriptor, _opts}, resources),

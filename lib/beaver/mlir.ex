@@ -323,6 +323,7 @@ defmodule Beaver.MLIR do
   end
 
   def to_string(%Identifier{ref: ref}, _opts), do: CAPI.beaver_raw_to_string_Identifier(ref)
+
   def to_string(%Location{ref: ref}, _opts) do
     if CAPI.beaver_raw_entity_is_null(:location, ref),
       do: {:error, "Location is null"},

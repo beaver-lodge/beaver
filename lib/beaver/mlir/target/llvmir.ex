@@ -3,6 +3,7 @@ defmodule Beaver.MLIR.Target.LLVMIR do
   alias Beaver.{Composer, MLIR, Native, Slang, Walker}
   alias MLIR.{CAPI, Context, Diagnostic, Module, Operation}
   import Bitwise
+
   @compile_keys ~w(triple cpu features opt_level ir_opt_level machine_opt_level pass_pipeline inliner_threshold merge_functions call_graph_profile slp_vectorization loop_vectorization pic format)a
   @native_metrics %{translate_ns: 0, opt_ns: 0, codegen_ns: 0}
   @unit_metrics Map.merge(@native_metrics, %{emit_ns: 0, lower_ns: 0})
@@ -69,6 +70,17 @@ defmodule Beaver.MLIR.Target.LLVMIR do
         "#{k}=#{if v == "", do: host[k], else: v}\n"
       end
 
+    extra = opt_descriptor(opts)
+
+    IO.iodata_to_binary(
+      target ++
+        [
+          "#{extra}pic=#{Keyword.get(opts, :pic, true)}\nformat=#{Keyword.get(opts, :format, :object)}\n"
+        ]
+    )
+  end
+
+  defp opt_descriptor(opts) do
     ir_opt = Keyword.get(opts, :ir_opt_level, Keyword.get(opts, :opt_level, 2))
     cg_opt = Keyword.get(opts, :machine_opt_level, Keyword.get(opts, :opt_level, 2))
     pipeline = Keyword.get(opts, :pass_pipeline, "")
@@ -78,19 +90,13 @@ defmodule Beaver.MLIR.Target.LLVMIR do
     slp_vec = Keyword.get(opts, :slp_vectorization, true)
     loop_vec = Keyword.get(opts, :loop_vectorization, true)
 
-    extra =
-      if ir_opt == cg_opt and pipeline == "" and inliner == -1 and not merge_fns and not cg_prof and slp_vec and loop_vec do
+    case {cg_opt, pipeline, inliner, merge_fns, cg_prof, slp_vec, loop_vec} do
+      {^ir_opt, "", -1, false, false, true, true} ->
         "opt=#{ir_opt}\n"
-      else
-        "opt=#{ir_opt}\ncg_opt=#{cg_opt}\npipeline=#{pipeline}\ninliner=#{inliner}\nmerge=#{merge_fns}\ncgp=#{cg_prof}\nslp=#{slp_vec}\nloopv=#{loop_vec}\n"
-      end
 
-    IO.iodata_to_binary(
-      target ++
-        [
-          "#{extra}pic=#{Keyword.get(opts, :pic, true)}\nformat=#{Keyword.get(opts, :format, :object)}\n"
-        ]
-    )
+      _ ->
+        "opt=#{ir_opt}\ncg_opt=#{cg_opt}\npipeline=#{pipeline}\ninliner=#{inliner}\nmerge=#{merge_fns}\ncgp=#{cg_prof}\nslp=#{slp_vec}\nloopv=#{loop_vec}\n"
+    end
   end
 
   @doc "Compiles MLIR or textual LLVM IR to an object (or `format: :assembly`), optionally returning timing metrics."
@@ -269,7 +275,11 @@ defmodule Beaver.MLIR.Target.LLVMIR do
   @doc "Full-LTO link and parallel split-module object compilation, raising on failure."
   @spec link_and_compile_objects!([binary()], keyword()) :: [binary()]
   def link_and_compile_objects!(modules, opts \\ []),
-    do: unwrap!(link_and_compile_objects(modules, Keyword.delete(opts, :return_metrics)), "link and compile to parallel objects")
+    do:
+      unwrap!(
+        link_and_compile_objects(modules, Keyword.delete(opts, :return_metrics)),
+        "link and compile to parallel objects"
+      )
 
   @doc """
   Mojo-style MLIR LLVM-dialect parallel module compilation: splits `module` into up to `:partitions`
@@ -333,7 +343,11 @@ defmodule Beaver.MLIR.Target.LLVMIR do
   @doc "Parallel MLIR-dialect split and object compilation, raising on failure."
   @spec compile_module_parallel!(Module.t() | Operation.t(), keyword()) :: [binary()]
   def compile_module_parallel!(module_or_op, opts \\ []),
-    do: unwrap!(compile_module_parallel(module_or_op, Keyword.delete(opts, :return_metrics)), "compile module in parallel")
+    do:
+      unwrap!(
+        compile_module_parallel(module_or_op, Keyword.delete(opts, :return_metrics)),
+        "compile module in parallel"
+      )
 
   @doc "Compiles textual LLVM IR to NVPTX assembly in-process."
   @spec compile_to_ptx(binary(), keyword()) :: {:ok, binary()} | {:error, binary()}
@@ -396,7 +410,9 @@ defmodule Beaver.MLIR.Target.LLVMIR do
   @spec compile_units!([map() | tuple()], keyword()) :: [map()]
   def compile_units!(units, opts \\ []), do: unwrap!(compile_units(units, opts), "compile units", true)
   defp unit!({id, key, source}), do: unit!(%{id: id, key: key, source: source})
-  defp unit!({id, key, source, weight}) when is_number(weight), do: unit!(%{id: id, key: key, source: source, weight: weight})
+
+  defp unit!({id, key, source, weight}) when is_number(weight),
+    do: unit!(%{id: id, key: key, source: source, weight: weight})
 
   defp unit!(%{id: id, key: key, source: source} = unit) do
     key = to_string(key)
@@ -414,21 +430,25 @@ defmodule Beaver.MLIR.Target.LLVMIR do
   defp unit!(other), do: raise(ArgumentError, "invalid compilation unit specification: #{inspect(other)}")
 
   defp compile_unit(unit, opts) do
-    ext = case opts[:format] do
-      :assembly -> ".s"
-      :llvm_ir -> ".ll"
-      :bitcode -> ".bc"
-      _ -> ".o"
-    end
-    dir = if opts[:cache_dir], do: Path.join([opts[:cache_dir], "objects", unit.key])
-    path = if dir, do: Path.join(dir, unit.key <> ext)
-    manifest = if dir, do: Path.join(dir, "manifest.json")
+    {path, manifest} = unit_cache_paths(opts[:cache_dir], unit.key, format_ext(opts[:format]))
     base = Map.take(unit, [:id, :key, :metadata]) |> Map.put(:path, path)
 
     case read_unit_cache(path, manifest) do
       {:ok, bytes, metadata} -> unit_result(base, bytes, true, @unit_metrics, Map.merge(metadata, unit.metadata))
       :miss -> build_unit(unit, base, manifest, opts)
     end
+  end
+
+  defp format_ext(:assembly), do: ".s"
+  defp format_ext(:llvm_ir), do: ".ll"
+  defp format_ext(:bitcode), do: ".bc"
+  defp format_ext(_), do: ".o"
+
+  defp unit_cache_paths(nil, _key, _ext), do: {nil, nil}
+
+  defp unit_cache_paths(cache_dir, key, ext) do
+    dir = Path.join([cache_dir, "objects", key])
+    {Path.join(dir, key <> ext), Path.join(dir, "manifest.json")}
   end
 
   defp read_unit_cache(nil, _), do: :miss
@@ -615,36 +635,49 @@ defmodule Beaver.MLIR.Target.LLVMIR do
     cg_level = Keyword.get(opts, :machine_opt_level, level)
     pipeline = Keyword.get(opts, :pass_pipeline, "")
     inliner = Keyword.get(opts, :inliner_threshold, -1)
-    pic = Keyword.get(opts, :pic, true)
-    merge_fns = Keyword.get(opts, :merge_functions, false)
-    cg_prof = Keyword.get(opts, :call_graph_profile, false)
-    slp_vec = Keyword.get(opts, :slp_vectorization, true)
-    loop_vec = Keyword.get(opts, :loop_vectorization, true)
+    format = Keyword.get(opts, :format, :object)
 
-    unless Enum.all?([triple, cpu, features, pipeline], &is_binary/1),
+    bools =
+      Enum.map(~w(pic merge_functions call_graph_profile slp_vectorization loop_vectorization)a, &bool_opt(opts, &1))
+
+    validate_compile_options!([triple, cpu, features, pipeline], ir_level, cg_level, inliner, bools, format)
+    flags = encode_compile_flags(bools, format)
+    {triple, cpu, features, ir_level, cg_level, pipeline, inliner, flags, opts[:return_metrics]}
+  end
+
+  defp bool_opt(opts, key) when key in [:pic, :slp_vectorization, :loop_vectorization],
+    do: Keyword.get(opts, key, true)
+
+  defp bool_opt(opts, key), do: Keyword.get(opts, key, false)
+
+  defp validate_compile_options!(strings, ir_level, cg_level, inliner, bools, format) do
+    unless Enum.all?(strings, &is_binary/1),
       do: raise(ArgumentError, ":triple, :cpu, :features, and :pass_pipeline must be strings")
 
-    unless ir_level in 0..3 and cg_level in 0..3 and is_boolean(pic) and is_integer(inliner) and
-             is_boolean(merge_fns) and is_boolean(cg_prof) and is_boolean(slp_vec) and is_boolean(loop_vec),
-           do: raise(ArgumentError, "invalid :opt_level, :pic, or pass-builder option")
-
-    format = Keyword.get(opts, :format, :object)
+    unless ir_level in 0..3 and cg_level in 0..3 and is_integer(inliner) and Enum.all?(bools, &is_boolean/1),
+      do: raise(ArgumentError, "invalid :opt_level, :pic, or pass-builder option")
 
     unless format in [:object, :assembly, :llvm_ir, :bitcode],
       do: raise(ArgumentError, ":format must be :object, :assembly, :llvm_ir, or :bitcode, got: #{inspect(format)}")
-
-    flags =
-      if(pic, do: 1, else: 0) |||
-        if(format == :assembly, do: 2, else: 0) |||
-        if(format == :llvm_ir, do: 4, else: 0) |||
-        if(merge_fns, do: 8, else: 0) |||
-        if(cg_prof, do: 16, else: 0) |||
-        if(format == :bitcode, do: 32, else: 0) |||
-        if(not slp_vec, do: 64, else: 0) |||
-        if(not loop_vec, do: 128, else: 0)
-
-    {triple, cpu, features, ir_level, cg_level, pipeline, inliner, flags, opts[:return_metrics]}
   end
+
+  defp encode_compile_flags([pic, merge_fns, cg_prof, slp_vec, loop_vec], format) do
+    format_flag(format) |||
+      bool_bit(pic, 1) |||
+      bool_bit(merge_fns, 8) |||
+      bool_bit(cg_prof, 16) |||
+      bool_bit(slp_vec, 0, 64) |||
+      bool_bit(loop_vec, 0, 128)
+  end
+
+  defp format_flag(:assembly), do: 2
+  defp format_flag(:llvm_ir), do: 4
+  defp format_flag(:bitcode), do: 32
+  defp format_flag(:object), do: 0
+
+  defp bool_bit(flag, on, off \\ 0)
+  defp bool_bit(true, on, _off), do: on
+  defp bool_bit(false, _on, off), do: off
 
   defp compile_source!(%Module{} = module), do: compile_source!(Operation.from_module(module))
 

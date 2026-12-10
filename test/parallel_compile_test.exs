@@ -77,9 +77,7 @@ defmodule Beaver.ParallelCompileTest do
     assert squares == Enum.map(items, &(&1 * &1))
 
     assert {:error, :boom} =
-             Beaver.Parallel.map(items, fn x -> if x == 5, do: {:error, :boom}, else: {:ok, x} end,
-               max_concurrency: 3
-             )
+             Beaver.Parallel.map(items, fn x -> if x == 5, do: {:error, :boom}, else: {:ok, x} end, max_concurrency: 3)
   end
 
   test "Beaver.Parallel.map_chunks produces identical deterministic chunks regardless of thread count" do
@@ -151,7 +149,12 @@ defmodule Beaver.ParallelCompileTest do
           assert metrics.split_ns >= 0
           assert metrics.codegen_ns > 0
 
-          lib = LLVMIR.link_shared!(Enum.map(objects, &%{object: &1}), Path.join(dir, "par_mlir" <> LLVMIR.shared_library_extension()))
+          lib =
+            LLVMIR.link_shared!(
+              Enum.map(objects, &%{object: &1}),
+              Path.join(dir, "par_mlir" <> LLVMIR.shared_library_extension())
+            )
+
           assert File.regular?(lib)
         end)
       end)
@@ -174,11 +177,16 @@ defmodule Beaver.ParallelCompileTest do
                  return_metrics: true
                )
 
-      assert length(objects) >= 1
+      assert objects != []
       assert Enum.all?(objects, &(is_binary(&1) and byte_size(&1) > 0))
       assert metrics.partitions == length(objects)
 
-      lib = LLVMIR.link_shared!(Enum.map(objects, &%{object: &1}), Path.join(dir, "par_obj" <> LLVMIR.shared_library_extension()))
+      lib =
+        LLVMIR.link_shared!(
+          Enum.map(objects, &%{object: &1}),
+          Path.join(dir, "par_obj" <> LLVMIR.shared_library_extension())
+        )
+
       assert File.regular?(lib)
     after
       File.rm_rf(dir)
