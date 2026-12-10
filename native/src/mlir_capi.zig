@@ -163,7 +163,7 @@ pub fn openKindFast(env: beam.env, comptime k: type) void {
     const has_custom_dtor = comptime (@typeInfo(k.T) == .@"struct" and @hasDecl(k.T, "destroy"));
     inline for (k.slots, 0..) |slot, idx| {
         slot.t.* = if (idx == 0 and has_custom_dtor)
-            beam.open_resource_type(env, slot.name.ptr, slot.dtor)
+            kinda.nifApi("enif_open_resource_type")(env, null, slot.name.ptr, slot.dtor, e.ERL_NIF_RT_CREATE | e.ERL_NIF_RT_TAKEOVER, null)
         else
             kinda.nifApi("enif_open_resource_type")(env, null, slot.name.ptr, null, e.ERL_NIF_RT_CREATE | e.ERL_NIF_RT_TAKEOVER, null);
     }

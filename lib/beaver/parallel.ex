@@ -4,7 +4,7 @@ defmodule Beaver.Parallel do
   `Support/Compiler/Threading.h` and `SplitPlanner`:
 
   - Single unified concurrency policy (`default_concurrency/1`) respecting `:max_concurrency`,
-    `BEAVER_MAX_CONCURRENCY`, `BTT_NATIVE_JOBS`, and `:beaver` application config so compilation
+    `BEAVER_MAX_CONCURRENCY`, and `:beaver` application config so compilation
     never oversubscribes interactive hosts.
   - Deterministic input-order results with optional **LPT (Longest Processing Time first)** makespan
     scheduling (`weight: fn item -> number end`), launching the heaviest compilation units first while
@@ -20,7 +20,7 @@ defmodule Beaver.Parallel do
 
   Precedence:
   1. `opts[:max_concurrency]` (positive integer)
-  2. `BEAVER_MAX_CONCURRENCY` or `BTT_NATIVE_JOBS` environment variable
+  2. `BEAVER_MAX_CONCURRENCY` environment variable
   3. `Application.get_env(:beaver, :max_concurrency)`
   4. Half of `System.schedulers_online/0`, clamped to `2..8` (at least 1 on 1-core hosts).
   """
@@ -39,7 +39,7 @@ defmodule Beaver.Parallel do
   end
 
   defp env_concurrency do
-    case System.get_env("BEAVER_MAX_CONCURRENCY") || System.get_env("BTT_NATIVE_JOBS") do
+    case System.get_env("BEAVER_MAX_CONCURRENCY") do
       nil ->
         nil
 
