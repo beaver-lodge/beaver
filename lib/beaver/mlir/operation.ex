@@ -284,13 +284,14 @@ defmodule Beaver.MLIR.Operation do
   def has_attribute?(%__MODULE__{ref: ref}, name),
     do: CAPI.beaver_raw_op_has_attr(ref, Kernel.to_string(name))
 
-  @doc "Reads and decodes an attribute value in a single native call, returning `nil` if absent."
-  @spec attribute_value(t(), String.t() | atom()) :: term()
-  def attribute_value(%__MODULE__{ref: ref}, name) do
+  @doc "Reads and decodes an attribute value in a single native call, returning `default` (default `nil`) if absent."
+  @spec attribute_value(t(), String.t() | atom(), term()) :: term()
+  def attribute_value(%__MODULE__{ref: ref}, name, default \\ nil) do
     key = if is_binary(name), do: name, else: Kernel.to_string(name)
 
     case CAPI.beaver_raw_op_get_attr_value(ref, key) do
       :__beaver_unsupported_attr__ -> raise CondClauseError, term: nil
+      nil -> default
       val -> val
     end
   end
@@ -335,6 +336,32 @@ defmodule Beaver.MLIR.Operation do
   def set_operands(%__MODULE__{} = op, values) when is_list(values) do
     mlirOperationSetOperands(op, length(values), Native.array(values, MLIR.Value))
     op
+  end
+
+  @doc """
+  Maps every operand of `op` through `fun` (or a map keyed by `MLIR.identity/1`) and updates
+  only the changed operand positions in place. Returns the number of replaced operands.
+  """
+  @spec replace_operands(t(), (MLIR.Value.t() -> MLIR.Value.t()) | %{optional(non_neg_integer()) => MLIR.Value.t()}) ::
+          non_neg_integer()
+  def replace_operands(%__MODULE__{} = op, replacements) when is_map(replacements) do
+    replace_operands(op, fn val -> Map.get(replacements, MLIR.identity(val), val) end)
+  end
+
+  def replace_operands(%__MODULE__{} = op, fun) when is_function(fun, 1) do
+    op
+    |> operands_list()
+    |> Enum.with_index()
+    |> Enum.reduce(0, fn {val, idx}, count ->
+      next = fun.(val)
+
+      if MLIR.identity(next) == MLIR.identity(val) do
+        count
+      else
+        set_operand(op, idx, next)
+        count + 1
+      end
+    end)
   end
 
   @doc "Returns the `index`-th region attached to `op` (defaults to region `0`)."

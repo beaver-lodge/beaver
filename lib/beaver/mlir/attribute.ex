@@ -316,4 +316,22 @@ defmodule Beaver.MLIR.Attribute do
   @doc "Returns all signed 64-bit integer elements of a dense elements attribute as a list."
   @spec dense_int64_values(t()) :: [integer()]
   def dense_int64_values(%__MODULE__{ref: ref}), do: CAPI.beaver_raw_attr_dense_i64_values(ref)
+
+  @doc "Returns all signed 32-bit integer elements of a dense i32 array attribute (`array<i32: ...>`) as a list."
+  @spec dense_i32_array_values(t()) :: [integer()]
+  def dense_i32_array_values(%__MODULE__{} = attr) do
+    case mlirDenseArrayGetNumElements(attr) |> Native.to_term() do
+      0 -> []
+      n -> Enum.map(0..(n - 1), &(mlirDenseI32ArrayGetElement(attr, &1) |> Native.to_term()))
+    end
+  end
+
+  @doc "Returns all signed 64-bit integer elements of a dense i64 array attribute (`array<i64: ...>`) as a list."
+  @spec dense_i64_array_values(t()) :: [integer()]
+  def dense_i64_array_values(%__MODULE__{} = attr) do
+    case mlirDenseArrayGetNumElements(attr) |> Native.to_term() do
+      0 -> []
+      n -> Enum.map(0..(n - 1), &(mlirDenseI64ArrayGetElement(attr, &1) |> Native.to_term()))
+    end
+  end
 end

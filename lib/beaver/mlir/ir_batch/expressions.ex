@@ -35,19 +35,11 @@ defmodule Beaver.MLIR.IRBatch.Expressions do
   def source(specs, declarations \\ []) do
     MLIR.Context.with_context(fn ctx ->
       MLIR.Module.with_module(MLIR.IRBatch.build_module!(ctx, specs, verify: false), fn module ->
-        calls = Beaver.Walker.find_ops(module, "func.call") |> Enum.chunk_every(256)
-        calls = Enum.flat_map(calls, &MLIR.IRBatch.read(&1, attributes: [:callee]))
-        signatures = Enum.map(calls, &signature/1)
-        MLIR.SymbolTable.ensure_declarations!(module, declarations ++ signatures)
+        MLIR.SymbolTable.declare_called_functions!(module, extra: declarations)
         MLIR.verify!(module)
         module |> MLIR.Module.body() |> MLIR.Block.operations() |> Enum.map_join("\n", &MLIR.to_string/1)
       end)
     end)
-  end
-
-  defp signature(call) do
-    types = &Enum.map(&1, fn type -> MLIR.to_string(type) end)
-    {MLIR.Attribute.value(call.attributes["callee"]), {types.(call.operand_types), types.(call.result_types)}}
   end
 
   def val(name, args, type, attrs \\ []), do: B.expression(:value, [name, args, type, attrs])
@@ -55,10 +47,33 @@ defmodule Beaver.MLIR.IRBatch.Expressions do
   def int(n, :i128), do: val("arith.constant", [], :i128, value: {:parse, "#{n} : i128"})
   def int(n, type), do: B.expression(:constant, [type, n])
   def arith(name, a, b, type \\ :i64), do: B.expression(:binary, [name, [a, b], type])
+  def add(a, b, type \\ :i64), do: arith("addi", a, b, type)
+  def sub(a, b, type \\ :i64), do: arith("subi", a, b, type)
+  def mul(a, b, type \\ :i64), do: arith("muli", a, b, type)
+  def band(a, b, type \\ :i64), do: arith("andi", a, b, type)
+  def bor(a, b, type \\ :i64), do: arith("ori", a, b, type)
+  def bxor(a, b, type \\ :i64), do: arith("xori", a, b, type)
+  def shl(a, b, type \\ :i64), do: arith("shli", a, b, type)
+  def shru(a, b, type \\ :i64), do: arith("shrui", a, b, type)
+  def shrs(a, b, type \\ :i64), do: arith("shrsi", a, b, type)
   def cmp(pred, a, b), do: B.expression(:compare, [pred, a, b])
   def all([value | rest]), do: Enum.reduce(rest, value, &arith("andi", &2, &1, :i1))
+  def any([value | rest]), do: Enum.reduce(rest, value, &arith("ori", &2, &1, :i1))
   def select(c, a, b, type \\ :i64), do: val("arith.select", [c, a, b], type)
   def cast(op, value, type), do: val("arith." <> op, [value], type)
+  def zext(value, type), do: cast("extui", value, type)
+  def sext(value, type), do: cast("extsi", value, type)
+  def trunc(value, type), do: cast("trunci", value, type)
+  def bitcast(value, type), do: cast("bitcast", value, type)
+  def p2i(ptr, type \\ :i64), do: val("llvm.ptrtoint", [ptr], type)
+  def i2p(int_val), do: val("llvm.inttoptr", [int_val], :ptr)
+
+  def extract_value(agg, index, type) when is_integer(index),
+    do: val("llvm.extractvalue", [agg], type, position: {:dense_i64, [index]})
+
+  def insert_value(agg, elem_val, index, agg_type) when is_integer(index),
+    do: val("llvm.insertvalue", [agg, elem_val], agg_type, position: {:dense_i64, [index]})
+
   def call(name, args, types), do: B.expression(:call, [name, args, List.wrap(types)])
 
   def gep(base, index, type),

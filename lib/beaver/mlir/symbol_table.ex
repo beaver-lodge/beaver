@@ -87,6 +87,33 @@ defmodule Beaver.MLIR.SymbolTable do
   @doc "Checks every signature before inserting missing declarations; returns module. Accepts types or textual type pairs."
   def ensure_declarations!(module, signatures, opts \\ []), do: declarations(module, signatures, opts, true)
 
+  @doc """
+  Scans `func.call` operations in `module`, infers `{operand_types, result_types}` signatures,
+  and ensures missing `func.func` declarations exist.
+
+  Options:
+  - `:filter` - predicate `fn callee_name -> boolean end` (default `fn _ -> true end`).
+  - `:extra` - additional `{name, signature}` pairs merged before checking/declaring.
+  - `:visibility` - visibility for newly created declarations (default `:private`).
+  """
+  @spec declare_called_functions!(MLIR.Module.t() | Operation.t(), keyword()) :: MLIR.Module.t() | Operation.t()
+  def declare_called_functions!(module, opts \\ []) when is_list(opts) do
+    filter = Keyword.get(opts, :filter, fn _ -> true end)
+    extra = Keyword.get(opts, :extra, [])
+
+    inferred =
+      for call <- Walker.find_ops(module, ["func.call"]),
+          callee = Operation.attribute_value(call, "callee"),
+          is_binary(callee),
+          filter.(callee) do
+        inputs = call |> Operation.operands_list() |> Enum.map(&MLIR.Value.type_string/1)
+        results = call |> Operation.results_list() |> Enum.map(&MLIR.Value.type_string/1)
+        {callee, {inputs, results}}
+      end
+
+    ensure_declarations!(module, extra ++ inferred, Keyword.drop(opts, [:filter, :extra]))
+  end
+
   defp declarations(module, signatures, opts, insert?, verify? \\ true) do
     root = symbol_root(module)
     ctx = MLIR.context(root)

@@ -15,7 +15,73 @@ defmodule Beaver.Build.ArtifactCache do
     end
   end
 
+  @doc "Returns a lowercase SHA-256 hex digest of `bytes`."
   def digest(bytes), do: :crypto.hash(:sha256, bytes) |> Base.encode16(case: :lower)
+
+  @doc """
+  Computes a deterministic SHA-256 fingerprint over the compiled BEAM `:md5` digests of `modules`.
+
+  Eliminates manual source-file lists when keying compiler/analysis caches: recompiling any module
+  in `modules` automatically invalidates the fingerprint.
+
+  Options:
+  - `:extra` - optional arbitrary Elixir term mixed into the hash via deterministic ETF encoding.
+  """
+  @spec module_fingerprint([module()], keyword()) :: String.t()
+  def module_fingerprint(modules, opts \\ []) when is_list(modules) and is_list(opts) do
+    entries =
+      modules
+      |> Enum.uniq()
+      |> Enum.sort()
+      |> Enum.map(fn mod ->
+        Code.ensure_loaded!(mod)
+        {mod, mod.module_info(:md5)}
+      end)
+
+    payload = {entries, Keyword.get(opts, :extra)}
+    payload |> :erlang.term_to_binary([:deterministic]) |> digest()
+  end
+
+  @doc """
+  Computes a deterministic SHA-256 fingerprint over all modules registered to OTP application `app`.
+
+  Automatically picks up newly added submodules without maintaining manual allowlists.
+
+  Options:
+  - `:prefix` - optional module or list of modules restricting the fingerprint to modules under
+    those namespace prefixes (e.g. `prefix: MyCompiler.Optimizer`).
+  - `:exclude` - optional list of modules to omit.
+  - `:extra` - optional arbitrary Elixir term mixed into the hash.
+  """
+  @spec app_fingerprint(atom(), keyword()) :: String.t()
+  def app_fingerprint(app, opts \\ []) when is_atom(app) and is_list(opts) do
+    _ = Application.load(app)
+
+    modules =
+      case :application.get_key(app, :modules) do
+        {:ok, list} when is_list(list) -> list
+        _ -> raise ArgumentError, "unable to inspect modules for OTP application #{inspect(app)}"
+      end
+
+    prefixes = opts |> Keyword.get(:prefix, []) |> List.wrap() |> Enum.map(&Module.split/1)
+    excluded = opts |> Keyword.get(:exclude, []) |> MapSet.new()
+
+    selected =
+      modules
+      |> Enum.reject(&MapSet.member?(excluded, &1))
+      |> filter_by_prefixes(prefixes)
+
+    module_fingerprint(selected, Keyword.take(opts, [:extra]))
+  end
+
+  defp filter_by_prefixes(modules, []), do: modules
+
+  defp filter_by_prefixes(modules, prefixes) do
+    Enum.filter(modules, fn mod ->
+      parts = Module.split(mod)
+      Enum.any?(prefixes, &List.starts_with?(parts, &1))
+    end)
+  end
 
   @doc """
   Maps JSON inputs through a revisioned analysis cache and returns `{values, newly_built_count}`.

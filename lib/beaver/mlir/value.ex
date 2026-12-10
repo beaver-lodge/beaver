@@ -62,6 +62,44 @@ defmodule Beaver.MLIR.Value do
   @spec has_uses?(t()) :: boolean()
   def has_uses?(%__MODULE__{ref: ref}), do: CAPI.beaver_raw_value_has_uses(ref)
 
+  @doc "Returns the defining operation, or `nil` for a block argument."
+  @spec defining_op(t()) :: MLIR.Operation.t() | nil
+  def defining_op(%__MODULE__{ref: ref}), do: CAPI.beaver_raw_value_owner(ref)
+
+  @doc "Returns all operations that use `value` (one entry per operand use)."
+  @spec users(t()) :: [MLIR.Operation.t()]
+  def users(%__MODULE__{} = value) do
+    value |> uses_list() |> Enum.map(&MLIR.OpOperand.owner/1)
+  end
+
+  @doc "Returns the number of operand uses of `value`."
+  @spec use_count(t()) :: non_neg_integer()
+  def use_count(%__MODULE__{} = value), do: value |> uses_list() |> length()
+
+  @doc "Returns `true` if `value` has exactly one operand use."
+  @spec has_one_use?(t()) :: boolean()
+  def has_one_use?(%__MODULE__{} = value), do: match?([_], uses_list(value))
+
+  @doc "Returns the unique user operation if `value` has exactly one use, otherwise `nil`."
+  @spec single_user(t()) :: MLIR.Operation.t() | nil
+  def single_user(%__MODULE__{} = value) do
+    case uses_list(value) do
+      [only] -> MLIR.OpOperand.owner(only)
+      _ -> nil
+    end
+  end
+
+  @doc "Returns `true` if every use of `value` belongs to `block`."
+  @spec used_only_in_block?(t(), MLIR.Block.t()) :: boolean()
+  def used_only_in_block?(%__MODULE__{} = value, %MLIR.Block{} = block) do
+    target_id = MLIR.identity(block)
+
+    Enum.all?(uses_list(value), fn use_op ->
+      owner_block = use_op |> MLIR.OpOperand.owner() |> MLIR.Operation.block()
+      owner_block != nil and MLIR.identity(owner_block) == target_id
+    end)
+  end
+
   @doc "Returns the value's type."
   defdelegate type(value), to: CAPI, as: :mlirValueGetType
 
