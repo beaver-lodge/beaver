@@ -33,7 +33,11 @@ add_mlir_public_c_api_library(
   LLVMSupport
   LLVMCore
   LLVMIRReader
+  LLVMBitReader
+  LLVMBitWriter
+  LLVMLinker
   LLVMPasses
+  LLVMTransformUtils
   LLVMTarget
   LLVMTargetParser
   LLVMCodeGen

@@ -1,8 +1,11 @@
 #include "mlir-c/Beaver/Analysis.h"
+#include "mlir-c/Beaver/Pass.h"
 #include "mlir/CAPI/IR.h"
+#include "mlir/CAPI/Pass.h"
 #include "mlir/CAPI/Rewrite.h"
 #include "mlir/CAPI/Support.h"
 #include "mlir/Analysis/Liveness.h"
+#include "mlir/Analysis/CFGLoopInfo.h"
 #include "mlir/Analysis/DataLayoutAnalysis.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
@@ -20,13 +23,89 @@
 #include "mlir/Interfaces/DataLayoutInterfaces.h"
 #include "mlir/Interfaces/FunctionInterfaces.h"
 #include "mlir/Interfaces/InferTypeOpInterface.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Pass/AnalysisManager.h"
+#include "mlir/Pass/Pass.h"
 #include "mlir/Transforms/DialectConversion.h"
 #include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/SmallBitVector.h"
+#include "llvm/ADT/SetVector.h"
 #include "llvm/Support/JSON.h"
 using namespace mlir;
 namespace {
+struct CFGLoopInvariantCodeMotion : PassWrapper<CFGLoopInvariantCodeMotion, OperationPass<func::FuncOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(CFGLoopInvariantCodeMotion)
+  StringRef getArgument() const override { return "beaver-cfg-licm"; }
+  void getDependentDialects(DialectRegistry &registry) const override { registry.insert<cf::ControlFlowDialect>(); }
+  void runOnOperation() override {
+    auto func = getOperation();
+    if (func.isExternal() || func.getBody().hasOneBlock()) return;
+    DominanceInfo dominance(func);
+    CFGLoopInfo loops(dominance.getDomTree(&func.getBody()));
+    auto order = loops.getLoopsInPreorder();
+    for (CFGLoop *loop : llvm::reverse(order)) {
+      Block *header = loop->getHeader(), *preheader = loop->getLoopPreheader();
+      if (!preheader) {
+        if (header->isEntryBlock()) {
+          preheader = new Block();
+          for (BlockArgument arg : header->getArguments()) preheader->addArgument(arg.getType(), arg.getLoc());
+          func.getBody().getBlocks().push_front(preheader);
+        } else {
+          preheader = new Block();
+          for (BlockArgument arg : header->getArguments()) preheader->addArgument(arg.getType(), arg.getLoc());
+          func.getBody().getBlocks().insert(header->getIterator(), preheader);
+          for (BlockOperand &use : llvm::make_early_inc_range(header->getUses()))
+            if (!loop->contains(use.getOwner()->getBlock())) use.set(preheader);
+        }
+        OpBuilder builder(preheader, preheader->end());
+        cf::BranchOp::create(builder, func.getLoc(), header, preheader->getArguments());
+        if (CFGLoop *parent = loop->getParentLoop()) parent->addBasicBlockToLoop(preheader, loops);
+        dominance.invalidate();
+      }
+      SmallVector<Block *, 4> latches;
+      for (Block *pred : header->getPredecessors())
+        if (loop->contains(pred)) latches.push_back(pred);
+      if (latches.empty()) continue;
+
+      auto guaranteedToExecute = [&](Block *block) {
+        if (block == header) return true;
+        if (loop->getBlocks().size() > 128) return false;
+        return llvm::all_of(latches, [&](Block *latch) { return dominance.dominates(block, latch); });
+      };
+
+      SmallVector<Operation *, 32> queue;
+      DenseSet<Operation *> queued;
+      for (Block *block : loop->getBlocks()) {
+        if (!guaranteedToExecute(block)) continue;
+        for (Operation &op : *block)
+          if (queued.insert(&op).second) queue.push_back(&op);
+      }
+      for (size_t idx = 0; idx < queue.size(); ++idx) {
+        Operation *op = queue[idx];
+        queued.erase(op);
+        if (isa<arith::ConstantOp, LLVM::ConstantOp, LLVM::ZeroOp, LLVM::UndefOp, LLVM::PoisonOp,
+                LLVM::AddressOfOp, LLVM::PtrToIntOp>(op))
+          continue;
+        if (auto gep = dyn_cast<LLVM::GEPOp>(op)) {
+          if (gep.getDynamicIndices().empty()) continue;
+        }
+        bool hoistable = isPure(op);
+        if (!hoistable) {
+          if (auto loadOp = dyn_cast<LLVM::LoadOp>(op)) hoistable = loadOp.getInvariant();
+        }
+        if (!loop->contains(op->getBlock()) || op->getNumRegions() || op->hasTrait<OpTrait::IsTerminator>() || !hoistable)
+          continue;
+        if (!llvm::all_of(op->getOperands(), [&](Value v) {
+              return !loop->contains(v.getParentBlock()) && dominance.dominates(v, preheader->getTerminator());
+            })) continue;
+        op->moveBefore(preheader->getTerminator());
+        for (Operation *user : op->getUsers())
+          if (loop->contains(user->getBlock()) && guaranteedToExecute(user->getBlock()) && queued.insert(user).second)
+            queue.push_back(user);
+      }
+    }
+  }
+};
 struct Session {
   Operation *root;
   ModuleAnalysisManager analyses;
@@ -47,6 +126,7 @@ bool hasLayout(Type type, DenseSet<Type> &visiting) {
   return type.isIntOrIndexOrFloat() || isa<DataLayoutTypeInterface>(type);
 }
 }
+MlirPass beaverCreateCFGLoopInvariantCodeMotionPass() { return wrap(new CFGLoopInvariantCodeMotion()); }
 void *beaverAnalysisCreate(MlirOperation root) { return new Session(unwrap(root)); }
 void beaverAnalysisDestroy(void *session) { delete static_cast<Session *>(session); }
 void beaverAnalysisInvalidate(void *session, unsigned preserved) {
@@ -233,6 +313,40 @@ extern "C" MLIR_CAPI_EXPORTED MlirType beaverConvertCompositeType(
   return wrap(replacer.replace(unwrap(type)));
 }
 namespace {
+struct SwitchTypeConversion : public OpConversionPattern<cf::SwitchOp> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult matchAndRewrite(cf::SwitchOp op, OneToNOpAdaptor adaptor,
+                                ConversionPatternRewriter &rewriter) const override {
+    if (adaptor.getFlag().size() != 1) return failure();
+    auto flatten = [](auto ranges) {
+      SmallVector<Value> values;
+      for (ValueRange range : ranges) llvm::append_range(values, range);
+      return values;
+    };
+    auto convertDest = [&](Block *block, ValueRange expected) -> FailureOr<Block *> {
+      if (block->isEntryBlock() || block->getArgumentTypes() == expected.getTypes()) return block;
+      auto conv = getTypeConverter()->convertBlockSignature(block);
+      if (!conv || expected.getTypes() != conv->getConvertedTypes()) return failure();
+      return rewriter.applySignatureConversion(block, *conv, getTypeConverter());
+    };
+    auto defaults = flatten(adaptor.getDefaultOperands());
+    auto defaultDest = convertDest(op.getDefaultDestination(), defaults);
+    if (failed(defaultDest)) return failure();
+    SmallVector<SmallVector<Value>> cases;
+    SmallVector<Block *> caseDests;
+    for (auto [dest, ranges] : llvm::zip(op.getCaseDestinations(), adaptor.getCaseOperands())) {
+      cases.push_back(flatten(ranges));
+      auto converted = convertDest(dest, cases.back());
+      if (failed(converted)) return failure();
+      caseDests.push_back(*converted);
+    }
+    SmallVector<ValueRange> operands;
+    for (auto &values : cases) operands.push_back(values);
+    rewriter.replaceOpWithNewOp<cf::SwitchOp>(op, adaptor.getFlag().front(), *defaultDest,
+                                            defaults, op.getCaseValuesAttr(), caseDests, operands);
+    return success();
+  }
+};
 struct FuncRegionSignatureConversion : public OpConversionPattern<func::FuncOp> {
   using OpConversionPattern::OpConversionPattern;
   LogicalResult matchAndRewrite(func::FuncOp op, OpAdaptor, ConversionPatternRewriter &rewriter) const override {
@@ -276,6 +390,7 @@ extern "C" MLIR_CAPI_EXPORTED void beaverPopulateStructuralTypeConversions(
     convTarget.addDynamicallyLegalOp<LLVM::ReturnOp>([tcPtr](LLVM::ReturnOp op) { return tcPtr->isLegal(op); });
   }
   if (domainMask & 2) {
+    patternSet.add<SwitchTypeConversion>(tc, patternSet.getContext(), 2);
     populateBranchOpInterfaceTypeConversionPattern(patternSet, tc);
     cf::populateCFStructuralTypeConversionsAndLegality(tc, patternSet, convTarget);
   }
@@ -456,67 +571,42 @@ extern "C" MLIR_CAPI_EXPORTED bool beaverLowerResumableCFG(
     return LLVM::GEPOp::create(builder, loc, ptrType, i8Type, framePtr, ArrayRef<LLVM::GEPArg>{dynIdx})
         .getRes();
   };
-  // 1. Insert save operations immediately before each safepoint.
-  for (size_t i = 0; i < numSafepoints; ++i) {
-    Operation *sp = sps[i];
-    OpBuilder builder(sp);
-    Location loc = sp->getLoc();
-    for (size_t k = 0; k < coloring.liveAt[i].size(); ++k) {
-      if (useFramePtr) {
-        Value liveVal = coloring.liveAt[i][k];
-        if (liveVal.getType().isIndex()) {
-          liveVal = arith::IndexCastOp::create(builder, loc, builder.getI64Type(), liveVal);
-        }
-        Value slotPtr = buildSlotPtr(builder, loc, coloring.slotsAt[i][k]);
-        LLVM::StoreOp::create(builder, loc, liveVal, slotPtr);
-      } else {
-        OperationState saveState(loc, unwrap(saveOpName));
-        saveState.addOperands(coloring.liveAt[i][k]);
-        saveState.addAttribute("slot", builder.getI64IntegerAttr(coloring.slotsAt[i][k]));
-        saveState.addAttribute("safepoint", builder.getI64IntegerAttr(i + 1));
-        builder.create(saveState);
-      }
-    }
-  }
-  // 2. Split each safepoint block right after the safepoint op, keeping a temporary branch from preBlock to resumeBlock
-  // so dominance reflects the linear order.
-  SmallVector<Block *> preBlocks(numSafepoints);
-  SmallVector<Block *> resumeBlocks(numSafepoints);
-  for (size_t i = 0; i < numSafepoints; ++i) {
-    Operation *sp = sps[i];
-    Block *preBlock = sp->getBlock();
-    Block *resumeBlock = preBlock->splitBlock(std::next(Block::iterator(sp)));
-    preBlocks[i] = preBlock;
-    resumeBlocks[i] = resumeBlock;
-    OpBuilder builder = OpBuilder::atBlockEnd(preBlock);
-    cf::BranchOp::create(builder, sp->getLoc(), resumeBlock);
-  }
-  // 3. Insert reload operations at the start of each resumeBlock and rewrite dominated uses from the deepest safepoint
-  // back to the first.
-  DominanceInfo splitDom(func);
+  // Split with temporary branches so dominance still describes linear execution.
+  // Each live value uses the same slot and storage type for save and reload.
+  SmallVector<Block *> resumeBlocks;
   SmallVector<SmallVector<Value>> reloadedAt(numSafepoints);
-  for (size_t i = 0; i < numSafepoints; ++i) {
-    OpBuilder builder = OpBuilder::atBlockBegin(resumeBlocks[i]);
-    Location loc = sps[i]->getLoc();
-    for (size_t k = 0; k < coloring.liveAt[i].size(); ++k) {
-      Value origVal = coloring.liveAt[i][k];
+  for (auto [i, sp] : llvm::enumerate(sps)) {
+    Location loc = sp->getLoc();
+    Block *preBlock = sp->getBlock();
+    Block *resume = preBlock->splitBlock(std::next(Block::iterator(sp)));
+    resumeBlocks.push_back(resume);
+    OpBuilder save(sp), load = OpBuilder::atBlockBegin(resume);
+    for (auto [value, slot] : llvm::zip(coloring.liveAt[i], coloring.slotsAt[i])) {
+      Type type = value.getType();
+      Value loaded;
       if (useFramePtr) {
-        Type origType = origVal.getType();
-        Type loadType = origType.isIndex() ? Type(builder.getI64Type()) : origType;
-        Value slotPtr = buildSlotPtr(builder, loc, coloring.slotsAt[i][k]);
-        Value loaded = LLVM::LoadOp::create(builder, loc, loadType, slotPtr).getRes();
-        if (origType.isIndex()) { loaded = arith::IndexCastOp::create(builder, loc, origType, loaded); }
-        reloadedAt[i].push_back(loaded);
+        Type storage = type.isIndex() ? save.getI64Type() : type;
+        Value stored = type.isIndex() ? arith::IndexCastOp::create(save, loc, storage, value) : value;
+        LLVM::StoreOp::create(save, loc, stored, buildSlotPtr(save, loc, slot));
+        loaded = LLVM::LoadOp::create(load, loc, storage, buildSlotPtr(load, loc, slot));
+        if (type.isIndex()) loaded = arith::IndexCastOp::create(load, loc, type, loaded);
       } else {
-        OperationState loadState(loc, unwrap(loadOpName));
-        loadState.addTypes(origVal.getType());
-        loadState.addAttribute("slot", builder.getI64IntegerAttr(coloring.slotsAt[i][k]));
-        loadState.addAttribute("safepoint", builder.getI64IntegerAttr(i + 1));
-        Operation *loadOp = builder.create(loadState);
-        reloadedAt[i].push_back(loadOp->getResult(0));
+        OperationState storeState(loc, unwrap(saveOpName)), loadState(loc, unwrap(loadOpName));
+        for (auto *state : {&storeState, &loadState}) {
+          state->addAttribute("slot", save.getI64IntegerAttr(slot));
+          state->addAttribute("safepoint", save.getI64IntegerAttr(i + 1));
+        }
+        storeState.addOperands(value);
+        save.create(storeState);
+        loadState.addTypes(type);
+        loaded = load.create(loadState)->getResult(0);
       }
+      reloadedAt[i].push_back(loaded);
     }
+    save.setInsertionPointToEnd(preBlock);
+    cf::BranchOp::create(save, loc, resume);
   }
+  DominanceInfo splitDom(func);
   for (size_t rev = numSafepoints; rev > 0; --rev) {
     size_t i = rev - 1;
     Block *resumeBlock = resumeBlocks[i];
@@ -530,50 +620,35 @@ extern "C" MLIR_CAPI_EXPORTED bool beaverLowerResumableCFG(
       });
     }
   }
-  // 4. Replace the temporary branch + safepoint in each preBlock with a suspend return.
+  // Replace each temporary branch and safepoint with a suspend return.
   bool isLLVMFunc = isa<LLVM::LLVMFuncOp>(func);
   SmallVector<Type> funcResTypes;
   if (auto fnOp = dyn_cast<FunctionOpInterface>(func)) { llvm::append_range(funcResTypes, fnOp.getResultTypes()); }
   for (size_t i = 0; i < numSafepoints; ++i) {
     Operation *sp = sps[i];
     Location loc = sp->getLoc();
-    Operation *tempBr = preBlocks[i]->getTerminator();
+    Operation *tempBr = sp->getBlock()->getTerminator();
     OpBuilder builder(tempBr);
-    if (funcResTypes.size() == 1 && isa<IntegerType, IndexType>(funcResTypes[0])) {
-      Type retType = funcResTypes[0];
-      if (isLLVMFunc) {
-        Value stateVal =
-            LLVM::ConstantOp::create(builder, loc, retType, builder.getIntegerAttr(retType, i + 1)).getRes();
-        LLVM::ReturnOp::create(builder, loc, ValueRange{stateVal});
-      } else {
-        Attribute stateAttr = retType.isIndex()
-                                  ? static_cast<Attribute>(builder.getIndexAttr(i + 1))
-                                  : static_cast<Attribute>(builder.getIntegerAttr(retType, i + 1));
-        Value stateVal = arith::ConstantOp::create(builder, loc, retType, cast<TypedAttr>(stateAttr));
-        func::ReturnOp::create(builder, loc, ValueRange{stateVal});
-      }
-    } else if (funcResTypes.empty() ||
-               (funcResTypes.size() == 1 && isa<LLVM::LLVMVoidType>(funcResTypes[0]))) {
-      if (isLLVMFunc)
-        LLVM::ReturnOp::create(builder, loc, ValueRange{});
-      else
-        func::ReturnOp::create(builder, loc);
-    } else { return false; }
+    auto constant = [&](OpBuilder &b, Type type, int64_t value) -> Value {
+      auto attr = b.getIntegerAttr(type, value);
+      return isLLVMFunc ? Value(LLVM::ConstantOp::create(b, loc, type, attr))
+                        : Value(arith::ConstantOp::create(b, loc, type, attr));
+    };
+    SmallVector<Value> results;
+    if (funcResTypes.size() == 1 && isa<IntegerType, IndexType>(funcResTypes[0]))
+      results.push_back(constant(builder, funcResTypes[0], i + 1));
+    else if (!funcResTypes.empty() &&
+             !(funcResTypes.size() == 1 && isa<LLVM::LLVMVoidType>(funcResTypes[0]))) return false;
+    if (isLLVMFunc) LLVM::ReturnOp::create(builder, loc, results);
+    else func::ReturnOp::create(builder, loc, results);
     tempBr->erase();
     if (!sp->use_empty() && sp->getNumResults() == 1 && isa<IntegerType>(sp->getResult(0).getType())) {
       OpBuilder resumeBuilder = OpBuilder::atBlockBegin(resumeBlocks[i]);
-      Type rType = sp->getResult(0).getType();
-      Value zero = isLLVMFunc
-                       ? Value(LLVM::ConstantOp::create(resumeBuilder, loc, rType,
-                                                        resumeBuilder.getIntegerAttr(rType, 0))
-                                   .getRes())
-                       : Value(arith::ConstantOp::create(resumeBuilder, loc, rType,
-                                                         resumeBuilder.getIntegerAttr(rType, 0)));
-      sp->getResult(0).replaceAllUsesWith(zero);
+      sp->getResult(0).replaceAllUsesWith(constant(resumeBuilder, sp->getResult(0).getType(), 0));
     }
     if (sp->use_empty()) sp->erase();
   }
-  // 5. Create entry dispatch block with cf.switch jumping to originalEntry or resumeBlocks.
+  // Dispatch entry to the original body or a resume block.
   Block *originalEntry = &body.front();
   Block *dispatchBlock = new Block();
   body.getBlocks().insert(body.begin(), dispatchBlock);
@@ -597,14 +672,65 @@ extern "C" MLIR_CAPI_EXPORTED bool beaverLowerResumableCFG(
   IntegerType switchIntType = dyn_cast<IntegerType>(stateValue.getType());
   if (!switchIntType) return false;
   SmallVector<APInt> caseValues;
-  SmallVector<Block *> caseDestinations;
   SmallVector<ValueRange> caseOperands;
   for (size_t i = 0; i < numSafepoints; ++i) {
     caseValues.push_back(APInt(switchIntType.getWidth(), i + 1));
-    caseDestinations.push_back(resumeBlocks[i]);
     caseOperands.push_back(ValueRange{});
   }
   cf::SwitchOp::create(entryBuilder, funcLoc, stateValue, originalEntry, ValueRange{},
-                       caseValues, caseDestinations, caseOperands);
+                       caseValues, resumeBlocks, caseOperands);
+  return true;
+}
+extern "C" MLIR_CAPI_EXPORTED bool beaverFindNonDominatingUses(
+    MlirOperation funcOp, BeaverNonDomUseCallback callback, void *data) {
+  Operation *func = unwrap(funcOp);
+  if (!func || !callback || func->getNumRegions() == 0 || func->getRegion(0).empty()) return false;
+  DominanceInfo dom(func);
+  Region &region = func->getRegion(0);
+  SmallVector<Block *, 32> stack{&region.front()};
+  DenseSet<Block *> seen;
+  SmallVector<Block *, 32> order;
+  while (!stack.empty()) {
+    Block *b = stack.pop_back_val();
+    if (!seen.insert(b).second) continue;
+    order.push_back(b);
+    if (Operation *term = b->getTerminator()) {
+      auto succs = term->getSuccessors();
+      for (unsigned i = succs.size(); i > 0; --i) stack.push_back(succs[i - 1]);
+    }
+  }
+  for (Block *b : order) {
+    for (Operation &op : *b) {
+      for (OpOperand &operand : op.getOpOperands()) {
+        Value v = operand.get();
+        if (!dom.dominates(v, &op)) {
+          callback(wrap(v), wrap(&op), static_cast<uint64_t>(operand.getOperandNumber()), data);
+        }
+      }
+    }
+  }
+  return true;
+}
+extern "C" MLIR_CAPI_EXPORTED bool beaverBatchLiveOut(
+    MlirOperation funcOp, const MlirBlock *blocks, size_t numBlocks,
+    const MlirValue *values, size_t numValues, BeaverLiveOutCallback callback, void *data) {
+  Operation *func = unwrap(funcOp);
+  if (!func || !callback) return false;
+  if (numBlocks == 0 || numValues == 0) return true;
+  Liveness liveness(func);
+  DenseMap<Value, uint64_t> valueIdx;
+  valueIdx.reserve(numValues * 2);
+  for (size_t i = 0; i < numValues; ++i) {
+    if (values[i].ptr) valueIdx.try_emplace(unwrap(values[i]), static_cast<uint64_t>(i));
+  }
+  for (size_t bi = 0; bi < numBlocks; ++bi) {
+    if (!blocks[bi].ptr) continue;
+    const LivenessBlockInfo *info = liveness.getLiveness(unwrap(blocks[bi]));
+    if (!info) continue;
+    for (Value v : info->out()) {
+      auto it = valueIdx.find(v);
+      if (it != valueIdx.end()) callback(static_cast<uint64_t>(bi), it->second, data);
+    }
+  }
   return true;
 }

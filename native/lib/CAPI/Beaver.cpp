@@ -12,6 +12,7 @@
 #include "mlir/Transforms/CompositePass.h"
 #include "mlir/Transforms/DialectConversion.h"
 #include "mlir/Transforms/Passes.h"
+#include "mlir/Transforms/RegionUtils.h"
 #include "mlir/IR/SymbolTable.h"
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallVector.h"
@@ -22,6 +23,7 @@
 #include <algorithm>
 #include <condition_variable>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -29,6 +31,13 @@
 #include <unordered_set>
 #include <vector>
 using namespace mlir;
+MLIR_CAPI_EXPORTED uint64_t beaverValueIdentity(MlirValue value) { return reinterpret_cast<uintptr_t>(value.ptr); }
+MLIR_CAPI_EXPORTED uint64_t beaverBlockIdentity(MlirBlock block) { return reinterpret_cast<uintptr_t>(block.ptr); }
+MLIR_CAPI_EXPORTED uint64_t beaverOperationIdentity(MlirOperation op) { return reinterpret_cast<uintptr_t>(op.ptr); }
+MLIR_CAPI_EXPORTED void beaverRegionEraseUnreachableBlocks(MlirRegion region) {
+  IRRewriter rewriter(unwrap(region)->getContext());
+  (void)eraseUnreachableBlocks(rewriter, *unwrap(region));
+}
 MLIR_CAPI_EXPORTED bool beaverContextIsMultithreadingEnabled(MlirContext context) {
   return unwrap(context)->isMultithreadingEnabled();
 }
@@ -346,6 +355,74 @@ MLIR_CAPI_EXPORTED const char *beaverStringRefGetData(MlirStringRef string_ref) 
 MLIR_CAPI_EXPORTED size_t beaverStringRefGetLength(MlirStringRef string_ref) { return string_ref.length; }
 MLIR_CAPI_EXPORTED uint64_t beaverOperationStructuralHashValue(MlirOperation op, uint32_t flags) {
   return static_cast<uint64_t>(mlirOperationStructuralHashValue(op, flags));
+}
+MLIR_CAPI_EXPORTED uint64_t beaverOperationDeepFingerprint(MlirOperation op, MlirStringRef ignoredRootAttr) {
+  Operation *root = unwrap(op);
+  if (!root) return 0;
+  StringRef ignored = ignoredRootAttr.length > 0 ? unwrap(ignoredRootAttr) : StringRef();
+  uint64_t h = 0xcbf29ce484222325ULL;
+  auto mix = [&](uint64_t v) {
+    h ^= v;
+    h *= 0x100000001b3ULL;
+  };
+  auto mixStr = [&](StringRef s) {
+    mix(s.size());
+    for (unsigned char ch : s) mix(ch);
+  };
+  llvm::DenseMap<Value, uint64_t> valIds;
+  llvm::DenseMap<Block *, uint64_t> blkIds;
+  uint64_t nextVal = 1, nextBlk = 1;
+  std::function<void(Operation *, bool)> hashOp = [&](Operation *cur, bool isRoot) {
+    mixStr(cur->getName().getStringRef());
+    mix(cur->getNumOperands());
+    for (Value v : cur->getOperands()) {
+      auto it = valIds.find(v);
+      mix(it != valIds.end() ? it->second : 0xdeadbeefULL);
+    }
+    mix(cur->getNumResults());
+    for (Value r : cur->getResults()) {
+      valIds[r] = nextVal++;
+      mix(static_cast<uint64_t>(mlir::hash_value(r.getType())));
+    }
+    mix(cur->getNumSuccessors());
+    for (Block *succ : cur->getSuccessors()) {
+      auto [it, ins] = blkIds.try_emplace(succ, nextBlk);
+      if (ins) ++nextBlk;
+      mix(it->second);
+    }
+    // Hash inherent properties (if any) and discardable attributes in sorted order.
+    if (Attribute props = cur->getPropertiesAsAttribute()) {
+      mix(0x50524f50ULL);
+      mix(static_cast<uint64_t>(mlir::hash_value(props)));
+    }
+    SmallVector<NamedAttribute, 8> attrs(cur->getDiscardableAttrs().begin(), cur->getDiscardableAttrs().end());
+    llvm::sort(attrs, [](const NamedAttribute &a, const NamedAttribute &b) {
+      return a.getName().getValue() < b.getName().getValue();
+    });
+    for (const NamedAttribute &na : attrs) {
+      StringRef key = na.getName().getValue();
+      if (isRoot && !ignored.empty() && key == ignored) continue;
+      mixStr(key);
+      mix(static_cast<uint64_t>(mlir::hash_value(na.getValue())));
+    }
+    mix(cur->getNumRegions());
+    for (Region &reg : cur->getRegions()) {
+      mix(reg.getBlocks().size());
+      for (Block &blk : reg) {
+        auto [it, ins] = blkIds.try_emplace(&blk, nextBlk);
+        if (ins) ++nextBlk;
+        mix(it->second);
+        mix(blk.getNumArguments());
+        for (BlockArgument arg : blk.getArguments()) {
+          valIds[arg] = nextVal++;
+          mix(static_cast<uint64_t>(mlir::hash_value(arg.getType())));
+        }
+        for (Operation &child : blk) hashOp(&child, false);
+      }
+    }
+  };
+  hashOp(root, true);
+  return h;
 }
 MLIR_CAPI_EXPORTED void beaverIRMappingClear(MlirIRMapping mapping) {
   // Upstream clear() resets only values; replace the whole map to clear all kinds.

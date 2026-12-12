@@ -14,7 +14,9 @@ defmodule Beaver.MLIR.Template.Registers do
   defmacro __using__(opts) do
     quote do
       @registers Map.new(unquote(opts))
-      @runtime_symbols Enum.map(~w(helper cold), &("#{@registers.prefix}#{@registers.runtime_prefix}_" <> &1))
+      @extra_runtime_names Enum.map(Map.get(@registers, :extra_runtime_symbols, []), &(@registers.prefix <> &1))
+      @runtime_prefix_sym "#{@registers.prefix}#{@registers.runtime_prefix}_"
+      @runtime_symbols Enum.map(~w(helper cold), &(@runtime_prefix_sym <> &1)) ++ @extra_runtime_names
       @reserved [@registers.prefix <> "poll" | @runtime_symbols]
       @inline_prefixes [@registers.prefix, "#{@registers.runtime_prefix}.value."]
       @signature_prefixes ["#{@registers.runtime_prefix}.raw." | @inline_prefixes]
@@ -24,16 +26,28 @@ defmodule Beaver.MLIR.Template.Registers do
       def resume_state_type, do: @registers.state
       def inline_source, do: unquote(__MODULE__).inline_source(@registers)
       def runtime_source, do: unquote(__MODULE__).runtime_source(@registers)
+      def inline_symbol?(name), do: inline_template_symbol?(name)
 
       use Beaver.MLIR.Template.Library,
-        libraries: [inline: :private, runtime: :preserve],
-        dependencies: [unquote(__MODULE__), @registers.runtime, CABI, CABI.Provider, Builder, Expressions, IRBatch],
+        libraries: [inline: :private, runtime: :public],
+        dependencies:
+          [unquote(__MODULE__), @registers.runtime, CABI, CABI.Provider, Builder, Expressions, IRBatch] ++
+            List.wrap(@registers[:extra_templates]) ++
+            List.wrap(@registers[:extra_runtime_templates]) ++
+            List.wrap(@registers[:extra_runtime_mlir]),
         signatures: &signature_symbol?/1,
         templates: &template_symbol?/2
 
       defp template_symbol?(name, :inline), do: inline_template_symbol?(name)
-      defp template_symbol?(name, :runtime), do: name in @runtime_symbols
-      defp inline_template_symbol?(name), do: name not in @reserved and String.starts_with?(name, @inline_prefixes)
+
+      defp template_symbol?(name, :runtime),
+        do: name in @runtime_symbols or String.starts_with?(name, @runtime_prefix_sym)
+
+      defp inline_template_symbol?(name),
+        do:
+          name not in @reserved and not String.starts_with?(name, @runtime_prefix_sym) and
+            String.starts_with?(name, @inline_prefixes)
+
       defp signature_symbol?(name), do: String.starts_with?(name, @signature_prefixes)
     end
   end
@@ -51,6 +65,93 @@ defmodule Beaver.MLIR.Template.Registers do
     end)
   end
 
+  defp cursor_offset(abi, value) do
+    t = tag(abi, value)
+    shifted = arith("shrui", field(value, 0), int(abi.cursor_shift))
+
+    if slice_tag = abi.tags[:binary_slice] do
+      slice_off = arith("andi", shifted, int(0x0FFF_FFFF))
+
+      select(
+        cmp(:eq, t, int(slice_tag)),
+        slice_off,
+        select(cmp(:eq, t, int(abi.tags.cursor)), shifted, int(0))
+      )
+    else
+      select(cmp(:eq, t, int(abi.tags.cursor)), shifted, int(0))
+    end
+  end
+
+  defp advance_binary_spec(abi) do
+    fun(abi, "binary_cursor", [bin: abi.term, delta: :i64], abi.term, fn b ->
+      {w0, b} = B.emit(b, field(:bin, 0))
+      {t, b} = B.emit(b, arith("andi", w0, int(abi.tag_mask)))
+
+      if slice_tag = abi.tags[:binary_slice] do
+        {is_slice, b} = B.emit(b, cmp(:eq, t, int(slice_tag)))
+        {shifted, b} = B.emit(b, arith("shrui", w0, int(abi.cursor_shift)))
+
+        {cur_off, b} =
+          B.emit(
+            b,
+            select(
+              is_slice,
+              arith("andi", shifted, int(0x0FFF_FFFF)),
+              select(cmp(:eq, t, int(abi.tags.cursor)), shifted, int(0))
+            )
+          )
+
+        {new_off, b} = B.emit(b, arith("addi", cur_off, :delta))
+        {slice_len, b} = B.emit(b, arith("shrui", w0, int(36)))
+        {new_len, b} = B.emit(b, arith("subi", slice_len, :delta))
+
+        slice_w0 =
+          arith("ori", arith("ori", int(slice_tag), arith("shli", new_off, int(8))), arith("shli", new_len, int(36)))
+
+        cursor_w0 = arith("ori", arith("shli", new_off, int(abi.cursor_shift)), int(abi.tags.cursor))
+        ret(b, pack(abi, [select(is_slice, slice_w0, cursor_w0), field(:bin, 1), field(:bin, 2)]))
+      else
+        {offset, b} = B.emit(b, cursor_offset(abi, :bin))
+        advanced = arith("shli", arith("addi", offset, :delta), int(abi.cursor_shift))
+        cursor = arith("ori", advanced, int(abi.tags.cursor))
+        ret(b, pack(abi, [cursor, field(:bin, 1), field(:bin, 2)]))
+      end
+    end)
+  end
+
+  defp try_predicate_spec(abi) do
+    fun(abi, "try_predicate", [v: abi.term, expected_tag: :i64], [abi.term, :i1], fn b ->
+      {w0, b} = B.emit(b, field(:v, 0))
+      emit_try_predicate_body(b, abi, w0, abi.tags[:atom])
+    end)
+  end
+
+  defp emit_try_predicate_body(b, abi, w0, nil) do
+    ret(b, [
+      box(abi, :bool_i1, cmp(:eq, w0, :expected_tag)),
+      cmp(:ule, arith("subi", w0, int(abi.tags.integer)), int(abi.tags.float - abi.tags.integer))
+    ])
+  end
+
+  defp emit_try_predicate_body(b, abi, w0, atom_tag) do
+    {t, b} = B.emit(b, arith("andi", w0, int(abi.tag_mask)))
+    imm_scalar = cmp(:ule, arith("subi", w0, int(abi.tags.integer)), int(abi.tags.float - abi.tags.integer))
+    is_atom_val = cmp(:eq, t, int(atom_tag))
+    is_imm = arith("ori", imm_scalar, is_atom_val, :i1)
+    is_imm = if c0 = abi.tags[:closure0], do: arith("ori", is_imm, cmp(:eq, t, int(c0)), :i1), else: is_imm
+
+    # For is_atom (expected_tag == boolean tag), BOTH boolean AND inline atom return true.
+    matched =
+      arith(
+        "ori",
+        cmp(:eq, w0, :expected_tag),
+        all([is_atom_val, cmp(:eq, :expected_tag, int(abi.tags.boolean))]),
+        :i1
+      )
+
+    ret(b, [box(abi, :bool_i1, matched), is_imm])
+  end
+
   defp core_specs(abi) do
     intrinsic = call("#{abi.runtime_prefix}_intrinsic_call", [:state, :index, :args, :outputs], :i32)
 
@@ -59,36 +160,35 @@ defmodule Beaver.MLIR.Template.Registers do
       fun(abi, "term_tag", [t: abi.term], :i64, tag(abi, :t)),
       fun(abi, "suspend", [s: :i32], :i32, :s),
       fun(abi, "intrinsic", [state: :ptr, index: :i64, args: :ptr, outputs: :ptr], :i32, intrinsic),
-      fun(abi, "binary_cursor", [bin: abi.term, delta: :i64], abi.term, fn b ->
-        {w0, b} = B.emit(b, field(:bin, 0))
-
-        offset =
-          select(
-            cmp(:eq, arith("andi", w0, int(abi.tag_mask)), int(abi.tags.cursor)),
-            arith("shrui", w0, int(abi.cursor_shift)),
-            int(0)
-          )
-
-        advanced = arith("shli", arith("addi", offset, :delta), int(abi.cursor_shift))
-        cursor = arith("ori", advanced, int(abi.tags.cursor))
-        ret(b, pack(abi, [cursor, field(:bin, 1), field(:bin, 2)]))
-      end),
-      fun(abi, "try_predicate", [v: abi.term, expected_tag: :i64], [abi.term, :i1], [
-        box(abi, :bool_i1, cmp(:eq, field(:v, 0), :expected_tag)),
-        cmp(:ule, arith("subi", field(:v, 0), int(abi.tags.integer)), int(abi.tags.float - abi.tags.integer))
-      ]),
+      advance_binary_spec(abi),
+      try_predicate_spec(abi),
       fun(abi, "truth", [v: abi.term], abi.term, fn b ->
-        {t, b} = B.emit(b, tag(abi, :v))
+        {w0, b} = B.emit(b, field(:v, 0))
+        {t, b} = B.emit(b, arith("andi", w0, int(abi.tag_mask)))
 
         false? = all([cmp(:eq, t, int(abi.tags.boolean)), cmp(:eq, field(:v, 1), int(0))])
-        falsy = arith("ori", false?, cmp(:eq, t, int(abi.tags.nil)), :i1)
+
+        nil? =
+          if nil_w0 = abi[:nil_atom_word0],
+            do: cmp(:eq, w0, int(nil_w0)),
+            else: cmp(:eq, t, int(abi.tags.nil))
+
+        falsy = arith("ori", false?, nil?, :i1)
         ret(b, box(abi, :bool_i1, arith("xori", falsy, int(1, :i1), :i1)))
+      end),
+      fun(abi, "byte", [bin: abi.term], [abi.term, abi.term], fn b ->
+        {offset, b} = B.emit(b, cursor_offset(abi, :bin))
+        {view, b} = B.emit(b, call("#{abi.runtime_prefix}_binary_view", [:bin], abi.term))
+        valid = all([cmp(:ne, field(view, 0), int(0)), cmp(:ult, offset, field(view, 2))])
+        b = B.guard(b, valid, :load, :empty)
+        {[byte, _], b} = B.emit(b, reg(abi, "load_byte_at", [field(view, 1), offset], [:i64, :ptr]))
+        b = ret(b, [box(abi, :int, byte), box(abi, :bool, int(1))])
+        ret(B.start_block(b, :empty), [box(abi, :int, int(0)), box(abi, :bool, int(0))])
       end),
       fun(abi, "load_byte_at", [base_i64: :i64, off: :i64], [:i64, :ptr], fn b ->
         {ptr, b} = B.emit(b, gep(val("llvm.inttoptr", [:base_i64], :ptr), :off, :i8))
         ret(b, [cast("extui", val("llvm.load", [ptr], :i8), :i64), ptr])
-      end),
-      byte_spec(abi)
+      end)
     ]
 
     boxes =
@@ -124,33 +224,6 @@ defmodule Beaver.MLIR.Template.Registers do
       end
 
     simple ++ negations ++ boxes ++ fields ++ shapes
-  end
-
-  defp byte_spec(abi) do
-    fun(abi, "byte", [bin: abi.term], [abi.term, abi.term], fn b ->
-      {w0, b} = B.emit(b, field(:bin, 0))
-      {t, b} = B.emit(b, arith("andi", w0, int(abi.tag_mask)))
-
-      {offset, b} =
-        B.emit(b, select(cmp(:eq, t, int(abi.tags.cursor)), arith("shrui", w0, int(abi.cursor_shift)), int(0)))
-
-      {view, b} = B.emit(b, call("#{abi.runtime_prefix}_binary_view", [:bin], abi.term))
-
-      valid =
-        all([
-          arith("ori", cmp(:eq, t, int(abi.tags.heap)), cmp(:eq, t, int(abi.tags.cursor)), :i1),
-          cmp(:ne, field(view, 0), int(0)),
-          cmp(:ult, offset, field(view, 2))
-        ])
-
-      address = arith("addi", field(view, 1), offset)
-      byte = cast("extui", val("llvm.load", [val("llvm.inttoptr", [address], :ptr)], :i8), :i64)
-
-      branches(b, valid, [box(abi, :int, byte), box(abi, :bool, int(1))], [
-        box(abi, :int, int(0)),
-        box(abi, :bool, int(0))
-      ])
-    end)
   end
 
   defp math_specs(abi) do
@@ -241,18 +314,27 @@ defmodule Beaver.MLIR.Template.Registers do
         rawConstantIndices: {:dense_i32, [0, index]}
       )
 
-  defp state_load(abi, index, type), do: val("llvm.load", [state_ptr(abi, index)], type)
+  defp state_load(abi, index, type, attrs \\ []), do: val("llvm.load", [state_ptr(abi, index)], type, attrs)
 
   defp state_specs(abi) do
+    read_cfg = Map.get(abi, :state_read_fields, ptr: [0, 1, 2, 8, 10], i64: [3, 4, 5, 6, 7, 9, 11])
+    write_cfg = Map.get(abi, :state_write_fields, i64: [4, 5, 6, 9])
+    inv_ptr = MapSet.new(Keyword.get(read_cfg, :invariant_ptr, []))
+    inv_i64 = MapSet.new(Keyword.get(read_cfg, :invariant_i64, []))
+
     reads =
-      for {type, indices} <- [ptr: [0, 1, 2, 8, 10], i64: [3, 4, 5, 6, 7, 9, 11]],
-          i <- indices,
-          do: fun(abi, "state_#{type}_#{i}", [state: :ptr], type, state_load(abi, i, type))
+      for {type, indices} <- [ptr: Keyword.get(read_cfg, :ptr, []), i64: Keyword.get(read_cfg, :i64, [])],
+          i <- indices do
+        inv? = if type == :ptr, do: i in inv_ptr, else: i in inv_i64
+        attrs = if inv?, do: [invariant: :unit], else: []
+        fun(abi, "state_#{type}_#{i}", [state: :ptr], type, state_load(abi, i, type, attrs))
+      end
 
     writes =
-      for i <- [4, 5, 6, 9] do
+      for {type, indices} <- [ptr: Keyword.get(write_cfg, :ptr, []), i64: Keyword.get(write_cfg, :i64, [])],
+          i <- indices do
         body = &ret(store(&1, state_ptr(abi, i), :val), [])
-        fun(abi, "set_state_i64_#{i}", [state: :ptr, val: :i64], [], body)
+        fun(abi, "set_state_#{type}_#{i}", [state: :ptr, val: type], [], body)
       end
 
     reads ++ writes
@@ -265,15 +347,37 @@ defmodule Beaver.MLIR.Template.Registers do
         args = [state_load(abi, 1, :ptr), load(state_load(abi, 8, :ptr), :pc, :ptr), :args, :outputs]
 
         attrs = [
-          "llvm.linkage": {:parse, "#llvm.linkage<internal>"},
+          "llvm.linkage": {:parse, "#llvm.linkage<linkonce_odr>"},
           "llvm.passthrough": {:parse, if(name == "cold", do: ~s(["noinline", "cold"]), else: ~s(["noinline"]))}
         ]
 
         spec = fun(abi, "#{abi.runtime_prefix}_#{name}", @runtime_inputs, :i32, indirect(callee, args))
-        Map.put(spec, :attributes, attrs)
+        Map.merge(spec, %{visibility: :public, attributes: attrs})
       end
 
-    "module {\n" <> source(specs) <> "\n}"
+    extra = Enum.flat_map(List.wrap(Map.get(abi, :extra_runtime_templates)), & &1.runtime_specs(abi))
+    extra_mlir = Enum.map(List.wrap(Map.get(abi, :extra_runtime_mlir)), & &1.runtime_mlir(abi))
+    extra_text = IO.iodata_to_binary(Enum.intersperse(extra_mlir, "\n"))
+
+    defined_in_extra =
+      Regex.scan(~r/func\.func\s+(?:(?:public|private|nested)\s+)?@([A-Za-z0-9_.$]+)/, extra_text,
+        capture: :all_but_first
+      )
+      |> List.flatten()
+      |> MapSet.new()
+
+    generated =
+      source(specs ++ extra)
+      |> String.split("\n")
+      |> Enum.reject(fn line ->
+        case Regex.run(~r/^\s*func\.func\s+private\s+@([A-Za-z0-9_.$]+)\(/, line) do
+          [_, name] -> MapSet.member?(defined_in_extra, name)
+          _ -> false
+        end
+      end)
+      |> Enum.join("\n")
+
+    IO.iodata_to_binary(["module {\n", generated, "\n", extra_text, "\n}\n"])
   end
 
   defp budget_spec(abi) do
@@ -299,41 +403,74 @@ defmodule Beaver.MLIR.Template.Registers do
   end
 
   defp view_spec(abi, checked?) do
-    fun(abi, "binary_view_#{if checked?, do: "checked", else: "pos"}", view_inputs(abi), abi.term, fn b ->
+    name = if checked?, do: "binary_view_checked", else: "binary_view_pos"
+
+    fun(abi, name, view_inputs(abi), abi.term, fn b ->
       {[w0, w1, w2], b} = B.emit(b, for(i <- 0..2, do: field(:input, i)))
       {[d0, d1, d2, d3, d4], b} = B.emit(b, for(i <- 0..4, do: load(:cache, int(i), :i64)))
       {t, b} = B.emit(b, arith("andi", w0, int(abi.tag_mask)))
       {cursor, b} = B.emit(b, cmp(:eq, t, int(abi.tags.cursor)))
-      {binary, b} = B.emit(b, arith("ori", cmp(:eq, t, int(abi.tags.heap)), cursor, :i1))
-
-      hit =
-        all([
-          cmp(if(checked?, do: :ne, else: :eq), d0, int(if(checked?, do: 0, else: 1))),
-          cmp(:eq, d1, w1),
-          cmp(:eq, d2, w2),
-          binary
-        ])
+      {is_slice, binary, b} = emit_binary_predicate(b, abi, t, cursor)
+      {hit, join_d0} = view_cache_hit(checked?, d0, d1, d2, w1, w2, binary)
 
       b =
-        B.end_block(b, {:cond_br, hit, {:join, [if(checked?, do: d0, else: int(1)), d3, d4]}, :miss})
+        B.end_block(b, {:cond_br, hit, {:join, [join_d0, d3, d4]}, :miss})
         |> B.start_block(:miss)
 
       b = store(b, gep(:args, int(0), abi.term), :input)
       {_, b} = B.emit(b, host(abi.services.binary_view))
       {view, b} = B.emit(b, load(:outputs, int(0), abi.term))
       {[m0, m1, m2], b} = B.emit(b, for(i <- 0..2, do: field(view, i)))
-      status = if checked?, do: select(binary, select(cmp(:ne, m0, int(0)), int(1), int(2)), int(0)), else: m0
+      status = view_cache_status(checked?, binary, m0)
 
       b =
         Enum.with_index([status, w1, w2, m1, m2])
         |> Enum.reduce(b, fn {v, i}, b -> store(b, gep(:cache, int(i), :i64), v) end)
 
       b = next(b, :join, [m0, m1, m2], :join, j0: :i64, j1: :i64, j2: :i64)
-      {offset, b} = B.emit(b, select(cursor, arith("shrui", w0, int(abi.cursor_shift)), int(0)))
-
-      valid = cast("extui", all([cmp(:ule, offset, :j2), cmp(:eq, :j0, int(1))]), :i64)
-      ret(b, pack(abi, [valid, arith("addi", :j1, offset), arith("subi", :j2, offset)]))
+      emit_view_result(b, abi, w0, cursor, is_slice)
     end)
+  end
+
+  defp emit_binary_predicate(b, abi, t, cursor) do
+    binary_base = arith("ori", cmp(:eq, t, int(abi.tags.heap)), cursor, :i1)
+
+    case abi.tags[:binary_slice] do
+      nil ->
+        {binary, b} = B.emit(b, binary_base)
+        {nil, binary, b}
+
+      slice_tag ->
+        {is_slice, b} = B.emit(b, cmp(:eq, t, int(slice_tag)))
+        {binary, b} = B.emit(b, arith("ori", binary_base, is_slice, :i1))
+        {is_slice, binary, b}
+    end
+  end
+
+  defp view_cache_hit(true, d0, d1, d2, w1, w2, binary),
+    do: {all([cmp(:ne, d0, int(0)), cmp(:eq, d1, w1), cmp(:eq, d2, w2), binary]), d0}
+
+  defp view_cache_hit(false, d0, d1, d2, w1, w2, binary),
+    do: {all([cmp(:eq, d0, int(1)), cmp(:eq, d1, w1), cmp(:eq, d2, w2), binary]), int(1)}
+
+  defp view_cache_status(true, binary, m0), do: select(binary, select(cmp(:ne, m0, int(0)), int(1), int(2)), int(0))
+  defp view_cache_status(false, _binary, m0), do: m0
+
+  defp emit_view_result(b, abi, w0, cursor, nil) do
+    {offset, b} = B.emit(b, select(cursor, arith("shrui", w0, int(abi.cursor_shift)), int(0)))
+    valid = cast("extui", all([cmp(:ule, offset, :j2), cmp(:eq, :j0, int(1))]), :i64)
+    ret(b, pack(abi, [valid, arith("addi", :j1, offset), arith("subi", :j2, offset)]))
+  end
+
+  defp emit_view_result(b, abi, w0, cursor, is_slice) do
+    {shifted, b} = B.emit(b, arith("shrui", w0, int(abi.cursor_shift)))
+    {offset, b} = B.emit(b, select(is_slice, arith("andi", shifted, int(0x0FFF_FFFF)), select(cursor, shifted, int(0))))
+    {slen, b} = B.emit(b, arith("shrui", w0, int(36)))
+    {rem_len, b} = B.emit(b, arith("subi", :j2, offset))
+    {out_len, b} = B.emit(b, select(is_slice, slen, rem_len))
+    in_bounds = all([cmp(:ule, offset, :j2), select(is_slice, cmp(:ule, slen, rem_len), int(1, :i1), :i1)])
+    valid = cast("extui", all([in_bounds, cmp(:eq, :j0, int(1))]), :i64)
+    ret(b, pack(abi, [valid, arith("addi", :j1, offset), out_len]))
   end
 
   defp binary_spec(abi) do
@@ -467,6 +604,14 @@ defmodule Beaver.MLIR.Template.Registers do
         Enum.map([false, true], &view_spec(abi, &1)) ++
         [budget_spec(abi), utf8_decoder("#{abi.prefix}utf8_decode"), binary_spec(abi)] ++ memory ++ forwards
 
-    IO.iodata_to_binary(["module {\n", source(specs ++ wrappers, declarations), "}\n"])
+    extra = Enum.flat_map(List.wrap(Map.get(abi, :extra_templates)), & &1.specs(abi))
+
+    extra_rt_decls =
+      Enum.flat_map(List.wrap(Map.get(abi, :extra_runtime_templates)), fn mod ->
+        Code.ensure_loaded(mod)
+        if function_exported?(mod, :runtime_declarations, 1), do: mod.runtime_declarations(abi), else: []
+      end)
+
+    IO.iodata_to_binary(["module {\n", source(specs ++ extra ++ wrappers, declarations ++ extra_rt_decls), "}\n"])
   end
 end

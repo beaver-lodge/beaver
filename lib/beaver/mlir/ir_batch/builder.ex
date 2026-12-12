@@ -15,6 +15,8 @@ defmodule Beaver.MLIR.IRBatch.Builder do
             block_constants: %{},
             data: %{}
 
+  @type t() :: %__MODULE__{}
+
   @predicates Map.new(Enum.with_index(~w(eq ne slt sle sgt sge ult ule ugt uge)a))
   def new(opts \\ []), do: %__MODULE__{data: Map.new(Keyword.get(opts, :data, []))}
   def start_block(b, name, args \\ [])
@@ -84,6 +86,20 @@ defmodule Beaver.MLIR.IRBatch.Builder do
   end
 
   def emit(b, value), do: {value, b}
+
+  @doc "Emits `expr` and pipes `{value, builder}` into `fun.(value, builder)`."
+  @spec bind(t(), term(), (term(), t() -> result)) :: result when result: var
+  def bind(b, expr, fun) when is_function(fun, 2) do
+    {val, b} = emit(b, expr)
+    fun.(val, b)
+  end
+
+  @doc "Emits multiple `{type, value}` constants in order, returning `{values, builder}`."
+  @spec constants(t(), [{atom(), term()}], keyword()) :: {[String.t()], t()}
+  def constants(b, pairs, opts \\ []) when is_list(pairs) and is_list(opts) do
+    Enum.map_reduce(pairs, b, fn {type, val}, acc -> constant(acc, type, val, opts) end)
+  end
+
   def constant_ref(b, type, value), do: Map.fetch!(b.constants, {type, value})
 
   def constant(b, type, value, opts \\ []) when is_atom(type) do
@@ -134,6 +150,88 @@ defmodule Beaver.MLIR.IRBatch.Builder do
 
   defp check_results!(values, types) do
     unless length(values) == length(types), do: raise(ArgumentError, "branch result count does not match join types")
+  end
+
+  @doc """
+  Emits a structured `cond_br` with `then_fn.(b)` and `else_fn.(b)` branches converging at a join
+  block carrying `types`.
+
+  Each branch callback must return `{values, builder}` matching `length(types)` (or just `builder`
+  when `types == []`). Returns `{join_values, builder}` positioned in the join block.
+  """
+  @spec if_else(
+          t(),
+          term(),
+          [atom() | String.t()],
+          (t() -> {[term()], t()} | t()),
+          (t() -> {[term()], t()} | t()),
+          keyword()
+        ) ::
+          {[String.t()], t()}
+  def if_else(b, condition, types, then_fn, else_fn, opts \\ [])
+      when is_list(types) and is_function(then_fn, 1) and is_function(else_fn, 1) do
+    {prefix, b} = if opts[:name], do: {opts[:name], b}, else: fresh(b, "if")
+    then_blk = Keyword.get(opts, :then, "#{prefix}_then")
+    else_blk = Keyword.get(opts, :else, "#{prefix}_else")
+    join_blk = Keyword.get(opts, :join, "#{prefix}_join")
+
+    b = end_block(b, {:cond_br, condition, then_blk, else_blk})
+    b = emit_branch_arm(b, then_blk, join_blk, types, then_fn)
+    b = emit_branch_arm(b, else_blk, join_blk, types, else_fn)
+    join(b, join_blk, types)
+  end
+
+  defp emit_branch_arm(b, blk_name, join_blk, types, arm_fn) do
+    b = start_block(b, blk_name)
+
+    case arm_fn.(b) do
+      %__MODULE__{current: nil} = done ->
+        done
+
+      %__MODULE__{} = open when types == [] ->
+        end_block(open, {:br, join_blk, []})
+
+      {values, %__MODULE__{} = open} ->
+        vals = List.wrap(values)
+        check_results!(vals, types)
+        end_block(open, {:br, join_blk, vals})
+    end
+  end
+
+  @doc """
+  Emits a structured loop with block-argument induction variables.
+
+  Branches from the current block to a generated loop header carrying `iter_types` initialized to
+  `init_values`, runs `body_fn.(iter_vars, ctl, builder)`, and opens the loop exit block carrying
+  `exit_types`, returning `{exit_vars, builder}`.
+
+  `ctl` provides:
+  - `ctl.header` / `ctl.exit` - generated block names
+  - `ctl.continue.(next_vals)` - `{:br, header, next_vals}` terminator
+  - `ctl.break.(exit_vals)` - `{:br, exit, exit_vals}` terminator
+  """
+  @spec loop(t(), [term()], [atom() | String.t()], [atom() | String.t()], (list(), map(), t() -> t()), keyword()) ::
+          {[String.t()], t()}
+  def loop(b, init_values, iter_types, exit_types, body_fn, opts \\ [])
+      when is_list(init_values) and is_list(iter_types) and is_list(exit_types) and is_function(body_fn, 3) do
+    check_results!(init_values, iter_types)
+    {prefix, b} = if opts[:name], do: {opts[:name], b}, else: fresh(b, "loop")
+    header_blk = Keyword.get(opts, :header, "#{prefix}_header")
+    exit_blk = Keyword.get(opts, :exit, "#{prefix}_exit")
+
+    b = end_block(b, {:br, header_blk, init_values})
+    {iter_vars, b} = join(b, header_blk, iter_types)
+
+    ctl = %{
+      header: header_blk,
+      exit: exit_blk,
+      continue: &{:br, header_blk, List.wrap(&1)},
+      break: &{:br, exit_blk, List.wrap(&1)}
+    }
+
+    b = body_fn.(iter_vars, ctl, b)
+    if b.current, do: raise(ArgumentError, "loop body #{inspect(header_blk)} must terminate its block")
+    join(b, exit_blk, exit_types)
   end
 
   def switch(b, selector, type, default, cases), do: end_block(b, {:switch, selector, type, default, cases})

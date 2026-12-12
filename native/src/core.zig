@@ -18,6 +18,7 @@ const llvm_ir = @import("llvm_ir.zig");
 const infer_type = @import("infer_type.zig");
 const capi_registry = @import("capi_registry.zig");
 const logical_result = @import("logical_result.zig");
+const ir_fast = @import("ir_fast.zig");
 const callback_nifs = .{kinda.callback_runtime.ReplyToken.nif("beaver_raw_callback_reply")};
 pub const nifs = capi_registry.nifs ++
     logical_result.nifs ++
@@ -34,13 +35,17 @@ pub const nifs = capi_registry.nifs ++
     @import("remarks.zig").nifs ++
     llvm_ir.nifs ++
     infer_type.nifs ++
-    triton.nifs;
+    triton.nifs ++
+    ir_fast.nifs;
 export const core_nifs: [nifs.len]e.ErlNifFunc = nifs;
 export const core_nifs_len: usize = nifs.len;
 pub fn open_all(env: beam.env) void {
-    kinda.open_internal_resource_types(env);
-    kinda.Internal.OpaqueStruct.open_all(env);
+    mlir_capi.openKindFast(env, kinda.Internal.USize);
+    mlir_capi.openKindFast(env, kinda.Internal.OpaquePtr);
+    mlir_capi.openKindFast(env, kinda.Internal.OpaqueArray);
+    mlir_capi.openKindFast(env, kinda.Internal.OpaqueStruct);
     mlir_capi.open_all(env);
+    ir_fast.init(env);
     kinda.callback_runtime.ReplyToken.open(env);
     unranked_memref_descriptor.open_all(env);
     action_tracing.open(env);

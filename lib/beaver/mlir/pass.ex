@@ -56,4 +56,8 @@ defmodule Beaver.MLIR.Pass do
       Beaver.Execution.run(ctx, :create_pass, {name, argument, desc, op, owner})
     end)
   end
+
+  @doc "Creates Beaver's natural-CFG loop-invariant code motion pass (`beaverCreateCFGLoopInvariantCodeMotionPass`)."
+  @spec cfg_licm() :: t()
+  def cfg_licm, do: CAPI.beaverCreateCFGLoopInvariantCodeMotionPass()
 end

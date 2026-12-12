@@ -35,19 +35,11 @@ defmodule Beaver.MLIR.IRBatch.Expressions do
   def source(specs, declarations \\ []) do
     MLIR.Context.with_context(fn ctx ->
       MLIR.Module.with_module(MLIR.IRBatch.build_module!(ctx, specs, verify: false), fn module ->
-        calls = Beaver.Walker.find_ops(module, "func.call") |> Enum.chunk_every(256)
-        calls = Enum.flat_map(calls, &MLIR.IRBatch.read(&1, attributes: [:callee]))
-        signatures = Enum.map(calls, &signature/1)
-        MLIR.SymbolTable.ensure_declarations!(module, declarations ++ signatures)
+        MLIR.SymbolTable.declare_called_functions!(module, extra: declarations)
         MLIR.verify!(module)
         module |> MLIR.Module.body() |> MLIR.Block.operations() |> Enum.map_join("\n", &MLIR.to_string/1)
       end)
     end)
-  end
-
-  defp signature(call) do
-    types = &Enum.map(&1, fn type -> MLIR.to_string(type) end)
-    {MLIR.Attribute.value(call.attributes["callee"]), {types.(call.operand_types), types.(call.result_types)}}
   end
 
   def val(name, args, type, attrs \\ []), do: B.expression(:value, [name, args, type, attrs])
@@ -55,10 +47,33 @@ defmodule Beaver.MLIR.IRBatch.Expressions do
   def int(n, :i128), do: val("arith.constant", [], :i128, value: {:parse, "#{n} : i128"})
   def int(n, type), do: B.expression(:constant, [type, n])
   def arith(name, a, b, type \\ :i64), do: B.expression(:binary, [name, [a, b], type])
+  def add(a, b, type \\ :i64), do: arith("addi", a, b, type)
+  def sub(a, b, type \\ :i64), do: arith("subi", a, b, type)
+  def mul(a, b, type \\ :i64), do: arith("muli", a, b, type)
+  def band(a, b, type \\ :i64), do: arith("andi", a, b, type)
+  def bor(a, b, type \\ :i64), do: arith("ori", a, b, type)
+  def bxor(a, b, type \\ :i64), do: arith("xori", a, b, type)
+  def shl(a, b, type \\ :i64), do: arith("shli", a, b, type)
+  def shru(a, b, type \\ :i64), do: arith("shrui", a, b, type)
+  def shrs(a, b, type \\ :i64), do: arith("shrsi", a, b, type)
   def cmp(pred, a, b), do: B.expression(:compare, [pred, a, b])
   def all([value | rest]), do: Enum.reduce(rest, value, &arith("andi", &2, &1, :i1))
+  def any([value | rest]), do: Enum.reduce(rest, value, &arith("ori", &2, &1, :i1))
   def select(c, a, b, type \\ :i64), do: val("arith.select", [c, a, b], type)
   def cast(op, value, type), do: val("arith." <> op, [value], type)
+  def zext(value, type), do: cast("extui", value, type)
+  def sext(value, type), do: cast("extsi", value, type)
+  def trunc(value, type), do: cast("trunci", value, type)
+  def bitcast(value, type), do: cast("bitcast", value, type)
+  def p2i(ptr, type \\ :i64), do: val("llvm.ptrtoint", [ptr], type)
+  def i2p(int_val), do: val("llvm.inttoptr", [int_val], :ptr)
+
+  def extract_value(agg, index, type) when is_integer(index),
+    do: val("llvm.extractvalue", [agg], type, position: {:dense_i64, [index]})
+
+  def insert_value(agg, elem_val, index, agg_type) when is_integer(index),
+    do: val("llvm.insertvalue", [agg, elem_val], agg_type, position: {:dense_i64, [index]})
+
   def call(name, args, types), do: B.expression(:call, [name, args, List.wrap(types)])
 
   def gep(base, index, type),
@@ -68,8 +83,47 @@ defmodule Beaver.MLIR.IRBatch.Expressions do
         rawConstantIndices: {:dense_i32, [-2_147_483_648]}
       )
 
+  def struct_gep(base, struct_type, index),
+    do:
+      val("llvm.getelementptr", [base], :ptr,
+        elem_type: {:type, struct_type},
+        rawConstantIndices: {:dense_i32, [0, index]}
+      )
+
+  def load_ptr(ptr, type, attrs \\ []), do: val("llvm.load", [ptr], type, attrs)
   def load(base, index, type), do: val("llvm.load", [gep(base, index, type)], type)
+
+  def load_unaligned(base, index, type, align \\ 1),
+    do: val("llvm.load", [gep(base, index, type)], type, alignment: {:i64, align})
+
+  def struct_load(base, struct_type, index, type, attrs \\ []),
+    do: load_ptr(struct_gep(base, struct_type, index), type, attrs)
+
   def store(b, ptr, value), do: B.operation(b, "llvm.store", [value, ptr], [], [], nil)
+  def store_ptr(b, ptr, value, attrs \\ []), do: B.operation(b, "llvm.store", [value, ptr], [], attrs, nil)
+
+  def struct_store(b, base, struct_type, index, value, attrs \\ []),
+    do: store_ptr(b, struct_gep(base, struct_type, index), value, attrs)
+
+  def global_addr(symbol), do: val("llvm.mlir.addressof", [], :ptr, global_name: {:symbol, symbol})
+  def null_ptr, do: val("llvm.mlir.zero", [], :ptr)
+  def intr(name, args, type, attrs \\ []), do: val("llvm.intr." <> name, args, type, attrs)
+  def ctlz_i64(x), do: intr("ctlz", [x], :i64, is_zero_poison: {:i1, 0})
+  def expect_i1(cond_val, expected), do: intr("expect", [cond_val, int(expected, :i1)], :i1)
+  def memcpy(b, dst, src, len), do: B.operation(b, "llvm.intr.memcpy", [dst, src, len], [], [isVolatile: {:i1, 0}], nil)
+
+  def cold_attrs,
+    do: ["llvm.linkage": {:parse, "#llvm.linkage<internal>"}, "llvm.passthrough": {:parse, ~s(["noinline", "cold"])}]
+
+  def noinline_attrs,
+    do: ["llvm.linkage": {:parse, "#llvm.linkage<internal>"}, "llvm.passthrough": {:parse, ~s(["noinline"])}]
+
+  def mem_read_attrs,
+    do: [
+      "llvm.memory_effects":
+        {:parse,
+         "#llvm.memory_effects<other = read, argMem = read, inaccessibleMem = read, errnoMem = read, targetMem0 = read, targetMem1 = read>"}
+    ]
 
   def ret(b, values) do
     {values, b} = B.emit(b, values)
@@ -82,36 +136,38 @@ defmodule Beaver.MLIR.IRBatch.Expressions do
     ret(B.start_block(b, :no), no)
   end
 
-  @doc "Signed i64 expressions plus a safety predicate. Bind the predicate and branch before consuming division or shift results."
+  @overflow_intrinsics %{"addi" => "sadd.with.overflow", "subi" => "ssub.with.overflow", "muli" => "smul.with.overflow"}
+
+  @doc "Signed i64 expressions plus a safety predicate. Uses hardware overflow intrinsics for checked add/sub/mul."
   def signed_binary(b, op, x, y, checked? \\ true) do
     min = -9_223_372_036_854_775_808
-    wide? = checked? and op in ~w(addi subi muli)
+    ov_intr = if checked?, do: @overflow_intrinsics[op]
 
-    {wide, b} =
-      if wide?, do: B.emit(b, arith(op, cast("extsi", x, :i128), cast("extsi", y, :i128), :i128)), else: {nil, b}
+    if ov_intr do
+      {pair, b} = B.emit(b, intr(ov_intr, [x, y], "!llvm.struct<(i64, i1)>"))
+      {res, b} = B.emit(b, val("llvm.extractvalue", [pair], :i64, position: {:dense_i64, [0]}))
+      {ov, b} = B.emit(b, val("llvm.extractvalue", [pair], :i1, position: {:dense_i64, [1]}))
+      {[res], arith("xori", ov, int(1, :i1), :i1), b}
+    else
+      safe =
+        cond do
+          op in ~w(divsi remsi div_rem) ->
+            all([cmp(:ne, y, int(0)), arith("ori", cmp(:ne, x, int(min)), cmp(:ne, y, int(-1)), :i1)])
 
-    safe =
-      cond do
-        wide? ->
-          all([cmp(:sge, wide, int(min, :i128)), cmp(:sle, wide, int(-min - 1, :i128))])
+          op in ~w(shli shrsi shrui) ->
+            cmp(:ult, y, int(64))
 
-        op in ~w(divsi remsi div_rem) ->
-          all([cmp(:ne, y, int(0)), arith("ori", cmp(:ne, x, int(min)), cmp(:ne, y, int(-1)), :i1)])
+          true ->
+            int(1, :i1)
+        end
 
-        op in ~w(shli shrsi shrui) ->
-          cmp(:ult, y, int(64))
-
-        true ->
-          int(1, :i1)
-      end
-
-    {binary_results(op, x, y, wide), safe, b}
+      {binary_results(op, x, y), safe, b}
+    end
   end
 
-  defp binary_results(_, _, _, wide) when not is_nil(wide), do: [cast("trunci", wide, :i64)]
-  defp binary_results(op, x, y, _) when is_atom(op), do: [cmp(op, x, y)]
-  defp binary_results("div_rem", x, y, _), do: [arith("divsi", x, y), arith("remsi", x, y)]
-  defp binary_results(op, x, y, _), do: [arith(op, x, y)]
+  defp binary_results(op, x, y) when is_atom(op), do: [cmp(op, x, y)]
+  defp binary_results("div_rem", x, y), do: [arith("divsi", x, y), arith("remsi", x, y)]
+  defp binary_results(op, x, y), do: [arith(op, x, y)]
   @doc "A bounded UTF-8 decoder returning `{codepoint, bits_consumed, valid}`; checks length before each load."
   def utf8_decoder(name) do
     function(name, [byte: :i64, addr: :ptr, rem: :i64], [:i64, :i64, :i1], fn b ->

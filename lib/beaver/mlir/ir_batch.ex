@@ -123,6 +123,96 @@ defmodule Beaver.MLIR.IRBatch do
   end
 
   @doc """
+  Builds an `llvm.mlir.global` operation inside `target` (`MLIR.Module`, `MLIR.Operation`, or `MLIR.Block`).
+  Supports either a static `:value` attribute or a single-block `:body` ending with `llvm.return`.
+  """
+  def build_global(target, global_spec, opts \\ [])
+      when (is_map(global_spec) or is_list(global_spec)) and is_list(opts) do
+    opts = Keyword.put_new(opts, :strategy, :auto)
+    target_block = resolve_container_block!(target)
+    ctx = resolve_container_context!(target, target_block, opts)
+    spec = if is_list(global_spec), do: Map.new(global_spec), else: global_spec
+
+    loc =
+      Map.get_lazy(spec, :location, fn ->
+        Keyword.get_lazy(opts, :location, fn -> MLIR.Location.unknown(ctx: ctx) end)
+      end)
+
+    attrs = build_global_attrs(spec, ctx)
+
+    global_op =
+      %Beaver.Changeset{name: "llvm.mlir.global", location: loc, context: ctx}
+      |> Beaver.Changeset.add_argument(attrs)
+      |> Beaver.Changeset.add_argument(MLIR.Region.create())
+      |> MLIR.Operation.create()
+
+    MLIR.Block.append(target_block, global_op)
+
+    case spec[:body] do
+      nil ->
+        {:ok, global_op, []}
+
+      body when is_list(body) ->
+        region = MLIR.CAPI.mlirOperationGetRegion(global_op, 0)
+        plan = create_cfg_blocks!(region, [%{name: :entry, arg_names: [], arg_types: [], body: body}], ctx, loc)
+        finalize_global_body(global_op, plan, spec, ctx, loc, opts)
+    end
+  end
+
+  defp build_global_attrs(spec, ctx) do
+    sym_name = Map.fetch!(spec, :name) |> to_string() |> String.trim_leading("@")
+    global_type = resolve_mlir_type(normalize_type_spec!(Map.fetch!(spec, :type)), ctx)
+    linkage = Map.get(spec, :linkage, "internal") |> to_string()
+
+    base = [
+      sym_name: MLIR.Attribute.string(sym_name, ctx: ctx),
+      global_type: MLIR.Attribute.type(global_type),
+      linkage: MLIR.Attribute.get("#llvm.linkage<#{linkage}>", ctx: ctx),
+      addr_space: MLIR.Attribute.integer(MLIR.Type.i32(ctx: ctx), Map.get(spec, :addr_space, 0))
+    ]
+
+    extra = Enum.map(Map.get(spec, :attributes, []), fn {k, v} -> {String.to_atom(to_string(k)), v} end)
+
+    base
+    |> maybe_put_attr(:constant, Map.get(spec, :constant, true), fn -> MLIR.Attribute.unit(ctx: ctx) end)
+    |> maybe_put_attr(:alignment, spec[:alignment], fn ->
+      MLIR.Attribute.integer(MLIR.Type.i64(ctx: ctx), spec[:alignment])
+    end)
+    |> maybe_put_global_value(spec[:value], ctx)
+    |> Kernel.++(extra)
+  end
+
+  defp maybe_put_attr(attrs, key, truthy, builder) do
+    if truthy, do: Keyword.put(attrs, key, builder.()), else: attrs
+  end
+
+  defp maybe_put_global_value(attrs, nil, _ctx), do: attrs
+  defp maybe_put_global_value(attrs, %MLIR.Attribute{} = attr, _ctx), do: Keyword.put(attrs, :value, attr)
+
+  defp maybe_put_global_value(attrs, {:string, s}, ctx) when is_binary(s),
+    do: Keyword.put(attrs, :value, MLIR.Attribute.string(s, ctx: ctx))
+
+  defp maybe_put_global_value(attrs, {:parse, s}, ctx) when is_binary(s),
+    do: Keyword.put(attrs, :value, MLIR.Attribute.get(s, ctx: ctx))
+
+  defp maybe_put_global_value(attrs, s, ctx) when is_binary(s),
+    do: Keyword.put(attrs, :value, MLIR.Attribute.string(s, ctx: ctx))
+
+  defp finalize_global_body(global_op, plan, spec, ctx, loc, opts) do
+    blocks = Map.new(plan, &{&1.name, &1.block})
+    initial = Map.new(Map.get(spec, :bindings, []))
+    {encoded_specs, _} = encode_cfg_blocks!(plan, blocks, "llvm.return", loc, initial)
+    verify = if opts[:verify] == true, do: global_op, else: opts[:verify]
+
+    with {:ok, _ops, _results, diagnostics} <-
+           submit_build(ctx, Enum.map(plan, & &1.block.ref), :blocks, encoded_specs, encode_verify_root(verify), opts) do
+      {:ok, global_op, diagnostics}
+    end
+  end
+
+  def build_global!(target, spec, opts \\ []), do: unwrap_build!(build_global(target, spec, opts), :build_global)
+
+  @doc """
   Creates a new `MLIR.Module` in `ctx` and populates it with `func_specs` using `build_function/3`. Verifies the
   resulting module once at the end by default (`verify: true`). An optional `:finalize` callback can insert
   declarations or imports before verification; failure destroys the partially built module.
@@ -135,7 +225,11 @@ defmodule Beaver.MLIR.IRBatch do
     per_fn_opts = opts |> Keyword.put(:ctx, ctx) |> Keyword.put(:verify, false) |> Keyword.delete(:return_details)
 
     try do
-      Enum.each(func_specs, fn func_spec -> {:ok, _fn_op, _} = build_function(module, func_spec, per_fn_opts) end)
+      Enum.each(func_specs, fn
+        %{kind: :global} = global_spec -> {:ok, _op, _} = build_global(module, global_spec, per_fn_opts)
+        func_spec -> {:ok, _fn_op, _} = build_function(module, func_spec, per_fn_opts)
+      end)
+
       if finalize = opts[:finalize], do: finalize.(module)
       verified = if Keyword.get(opts, :verify, true), do: MLIR.verify(module), else: {:ok, module}
 

@@ -15,13 +15,34 @@ defmodule Beaver.MLIR.ConversionPattern do
   @spec add(RewritePatternSet.t(), String.Chars.t(), MLIR.TypeConverter.t(), callback(), keyword()) ::
           RewritePatternSet.t()
   def add(
-        %RewritePatternSet{ref: set_ref} = set,
+        %RewritePatternSet{} = set,
         root_name,
-        %MLIR.TypeConverter{registration: registration},
+        %MLIR.TypeConverter{} = converter,
         callback,
         opts \\ []
       )
       when is_function(callback, 3) do
+    do_add(set, root_name, converter, callback, opts)
+  end
+
+  @doc false
+  def add_slot(
+        %RewritePatternSet{} = set,
+        root_name,
+        %MLIR.TypeConverter{} = converter,
+        {:beaver_cb_slot, _} = slot,
+        opts \\ []
+      ) do
+    do_add(set, root_name, converter, slot, opts)
+  end
+
+  defp do_add(
+         %RewritePatternSet{ref: set_ref} = set,
+         root_name,
+         %MLIR.TypeConverter{registration: registration},
+         callback,
+         opts
+       ) do
     case Keyword.keys(opts) -- [:ctx, :benefit, :one_to_n, :timeout] do
       [] -> :ok
       unsupported -> raise ArgumentError, "unsupported ConversionPattern options: #{inspect(unsupported)}"
@@ -50,7 +71,10 @@ defmodule Beaver.MLIR.ConversionPattern do
   end
 
   @doc false
-  @spec unwrap_callback(term()) :: {String.t() | nil, callback()}
+  @spec unwrap_callback(term()) :: {String.t() | nil, callback() | {:beaver_cb_slot, non_neg_integer()}}
+  def unwrap_callback({@callback_envelope, root_name, {:beaver_cb_slot, _} = slot})
+      when is_binary(root_name), do: {root_name, slot}
+
   def unwrap_callback({@callback_envelope, root_name, callback})
       when is_binary(root_name) and is_function(callback, 3), do: {root_name, callback}
 

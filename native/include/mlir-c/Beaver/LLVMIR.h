@@ -17,9 +17,27 @@ MLIR_CAPI_EXPORTED MlirLogicalResult beaverCompileLLVMIRToPTX(MlirStringRef llvm
 /// Internal object compilation adapters shared by the C++ implementation and Zig bindings.
 MLIR_CAPI_EXPORTED void beaverLLVMGetHostTarget(MlirStringCallback callback, void *data);
 MLIR_CAPI_EXPORTED MlirLogicalResult beaverCompileToObject(MlirOperation module, MlirStringRef ir,
-    MlirStringRef triple, MlirStringRef cpu, MlirStringRef features, unsigned level, bool pic, bool assembly,
+    MlirStringRef triple, MlirStringRef cpu, MlirStringRef features, unsigned irLevel, unsigned cgLevel,
+    MlirStringRef passPipeline, int inlinerThreshold, unsigned flags,
     uint64_t *timings, MlirStringCallback output, MlirStringCallback error, void *data);
+MLIR_CAPI_EXPORTED MlirLogicalResult beaverLinkToObject(const MlirStringRef *modules, size_t numModules,
+    const MlirStringRef *exports, size_t numExports,
+    MlirStringRef triple, MlirStringRef cpu, MlirStringRef features, unsigned irLevel, unsigned cgLevel,
+    MlirStringRef passPipeline, int inlinerThreshold, unsigned flags,
+    uint64_t *timings, MlirStringCallback output, MlirStringCallback error, void *data);
+typedef void (*BeaverObjectCallback)(size_t index, MlirStringRef bytes, void *data);
+MLIR_CAPI_EXPORTED MlirLogicalResult beaverCompileToObjects(MlirOperation module, MlirStringRef ir,
+    MlirStringRef triple, MlirStringRef cpu, MlirStringRef features, unsigned irLevel, unsigned cgLevel,
+    MlirStringRef passPipeline, int inlinerThreshold, unsigned flags, unsigned numPartitions, unsigned maxThreads,
+    uint64_t *timings, BeaverObjectCallback output, MlirStringCallback error, void *data);
+MLIR_CAPI_EXPORTED MlirLogicalResult beaverLinkToObjects(const MlirStringRef *modules, size_t numModules,
+    const MlirStringRef *exports, size_t numExports,
+    MlirStringRef triple, MlirStringRef cpu, MlirStringRef features, unsigned irLevel, unsigned cgLevel,
+    MlirStringRef passPipeline, int inlinerThreshold, unsigned flags, unsigned numPartitions, unsigned maxThreads,
+    uint64_t *timings, BeaverObjectCallback output, MlirStringCallback error, void *data);
 MLIR_CAPI_EXPORTED MlirModule beaverExtractFunctionModule(MlirOperation module, MlirStringRef name, bool globals);
+MLIR_CAPI_EXPORTED size_t beaverSplitMLIRModule(MlirOperation module, unsigned numPartitions,
+    MlirStringRef uniqueSuffix, MlirModule *outModules);
 #ifdef __cplusplus
 }
 #endif

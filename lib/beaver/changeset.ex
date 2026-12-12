@@ -190,6 +190,9 @@ defmodule Beaver.Changeset do
 
   defp resolve_shorthand_attribute!({:type, %Type{} = t}), do: MLIR.Attribute.type(t)
 
+  defp resolve_shorthand_attribute!({:type, shorthand}) when is_map_key(@shorthand_types, shorthand),
+    do: resolve_shorthand_attribute!({:type, Map.fetch!(@shorthand_types, shorthand)})
+
   defp resolve_shorthand_attribute!({:type, s}) when is_binary(s),
     do: Deferred.defer(&MLIR.Attribute.type(Type.get(s, ctx: &1)))
 

@@ -198,7 +198,14 @@ defmodule Beaver.MLIR.Attribute do
     end)
   end
 
-  def string(str, opts \\ []), do: Deferred.from_opts(opts, &mlirStringAttrGet(&1, StringRef.create(str)))
+  def string(str, opts \\ [])
+
+  def string(str, opts) when is_binary(str),
+    do: Deferred.from_opts(opts, &CAPI.beaver_raw_string_attr(&1.ref, str))
+
+  def string(str, opts),
+    do: Deferred.from_opts(opts, &mlirStringAttrGet(&1, StringRef.create(str)))
+
   def type(%Deferred{} = type), do: Deferred.defer(&type(Deferred.resolve(type, &1)))
   def type(%Type{} = t), do: mlirTypeAttrGet(t)
 
@@ -283,15 +290,10 @@ defmodule Beaver.MLIR.Attribute do
   end
 
   @doc "Get the value of the attribute. The return type depends on the attribute type:"
-  def value(%__MODULE__{} = attribute) do
-    cond do
-      type?(attribute) -> mlirTypeAttrGetValue(attribute)
-      string?(attribute) -> mlirStringAttrGetValue(attribute) |> to_string()
-      bool?(attribute) -> mlirBoolAttrGetValue(attribute) |> Native.to_term()
-      integer?(attribute) -> mlirIntegerAttrGetValueInt(attribute) |> Native.to_term()
-      float?(attribute) -> mlirFloatAttrGetValueDouble(attribute) |> Native.to_term()
-      flat_symbol_ref?(attribute) -> mlirFlatSymbolRefAttrGetValue(attribute) |> to_string()
-      unit?(attribute) -> :unit
+  def value(%__MODULE__{ref: ref}) do
+    case CAPI.beaver_raw_attr_value(ref) do
+      :__beaver_unsupported_attr__ -> raise CondClauseError, term: nil
+      val -> val
     end
   end
 
@@ -304,5 +306,32 @@ defmodule Beaver.MLIR.Attribute do
         Native.array(Enum.map(strides, &MLIR.ShapedType.to_dynamic_magic_number(&1, :stride)), Native.I64)
       )
     end)
+  end
+
+  @doc "Returns the `index`-th signed 64-bit integer element of a dense elements attribute."
+  @spec dense_int64_at(t(), non_neg_integer()) :: integer()
+  def dense_int64_at(%__MODULE__{} = attr, index) when is_integer(index) and index >= 0,
+    do: mlirDenseElementsAttrGetInt64Value(attr, index) |> Native.to_term()
+
+  @doc "Returns all signed 64-bit integer elements of a dense elements attribute as a list."
+  @spec dense_int64_values(t()) :: [integer()]
+  def dense_int64_values(%__MODULE__{ref: ref}), do: CAPI.beaver_raw_attr_dense_i64_values(ref)
+
+  @doc "Returns all signed 32-bit integer elements of a dense i32 array attribute (`array<i32: ...>`) as a list."
+  @spec dense_i32_array_values(t()) :: [integer()]
+  def dense_i32_array_values(%__MODULE__{} = attr) do
+    case mlirDenseArrayGetNumElements(attr) |> Native.to_term() do
+      0 -> []
+      n -> Enum.map(0..(n - 1), &(mlirDenseI32ArrayGetElement(attr, &1) |> Native.to_term()))
+    end
+  end
+
+  @doc "Returns all signed 64-bit integer elements of a dense i64 array attribute (`array<i64: ...>`) as a list."
+  @spec dense_i64_array_values(t()) :: [integer()]
+  def dense_i64_array_values(%__MODULE__{} = attr) do
+    case mlirDenseArrayGetNumElements(attr) |> Native.to_term() do
+      0 -> []
+      n -> Enum.map(0..(n - 1), &(mlirDenseI64ArrayGetElement(attr, &1) |> Native.to_term()))
+    end
   end
 end

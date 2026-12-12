@@ -64,6 +64,20 @@ defmodule Beaver.MLIR.TypeConverter do
     end
   end
 
+  @doc false
+  for {_key, name, _callback_type, _arity} <- @callbacks do
+    def add_slot(%__MODULE__{} = converter, unquote(name), {:beaver_cb_slot, _} = slot) do
+      :ok =
+        apply(CAPI, unquote(:"beaver_raw_type_converter_#{name}"), [
+          converter.registration,
+          slot,
+          converter.timeout_ms
+        ])
+
+      converter
+    end
+  end
+
   @doc """
   Adds a native, callback-free mapping from any source type to one target type.
 

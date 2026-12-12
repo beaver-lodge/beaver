@@ -16,11 +16,15 @@ defmodule Beaver.MLIR.RewriterBase do
   @extra_helpers for {name, arities} <- [
                        replace: 3..3,
                        replace_op: 3..3,
+                       replace_and_erase!: 3..3,
+                       erase_safe!: 2..2,
+                       staged_rewrite: 4..4,
                        move_region_blocks: 3..3,
                        with_insertion_point: 2..3,
                        emit_op: 3..5,
                        emit_results: 3..5,
                        emit: 3..5,
+                       emit_expr: 3..3,
                        scf_if: 5..6,
                        pack_struct: 4..4,
                        unpack_struct: 3..4
@@ -30,7 +34,19 @@ defmodule Beaver.MLIR.RewriterBase do
   @doc false
   def helpers, do: @extra_helpers ++ @helpers
   @doc false
-  def polymorphic_helper_names, do: [:emit_op, :emit_results, :emit, :scf_if, :pack_struct, :unpack_struct]
+  def polymorphic_helper_names,
+    do: [
+      :emit_op,
+      :emit_results,
+      :emit,
+      :emit_expr,
+      :erase_safe!,
+      :replace_and_erase!,
+      :staged_rewrite,
+      :scf_if,
+      :pack_struct,
+      :unpack_struct
+    ]
 
   @doc """
   Moves all blocks from `source` region to the end of `destination` region through MLIR's rewriter infrastructure
@@ -265,9 +281,111 @@ defmodule Beaver.MLIR.RewriterBase do
     end
   end
 
-  defp to_base(%__MODULE__{} = base), do: base
-  defp to_base(%MLIR.PatternRewriter{} = rw), do: MLIR.PatternRewriter.as_base(rw)
-  defp to_base(%MLIR.ConversionPatternRewriter{} = rw), do: MLIR.ConversionPatternRewriter.as_base(rw)
+  @doc """
+  Clears the rewriter's insertion point before erasing `op` so the rewriter never retains a
+  dangling iterator pointing at a freed operation.
+  """
+  @spec erase_safe!(rewriter_like(), Operation.t()) :: :ok
+  def erase_safe!(rewriter, %Operation{} = op) do
+    base = to_base(rewriter)
+    clear_insertion_point(base)
+    erase_op(base, op)
+    :ok
+  end
+
+  @doc """
+  Replaces all uses of `from` with `replacement` (`Operation`, single `Value`, or `[Value]`),
+  clears the insertion point safely, and erases `from`.
+  """
+  @spec replace_and_erase!(rewriter_like(), Operation.t(), Operation.t() | Value.t() | [Value.t()]) :: :ok
+  def replace_and_erase!(rewriter, %Operation{} = from, replacement) do
+    base = to_base(rewriter)
+    clear_insertion_point(base)
+    replace_op(base, from, replacement)
+    :ok
+  end
+
+  @doc """
+  Two-phase safe rewrite helper: collects rewrite descriptors from `items` via `collect_fn`
+  before mutating the IR with `apply_fn.(descriptor, base_rewriter)`, preventing iterator
+  invalidation during block/region traversal.
+
+  Returns the number of applied rewrite descriptors.
+  """
+  @spec staged_rewrite(rewriter_like(), Enumerable.t(), (term() -> [term()] | term() | nil), (term(), t() -> term())) ::
+          non_neg_integer()
+  def staged_rewrite(rewriter, items, collect_fn, apply_fn)
+      when is_function(collect_fn, 1) and is_function(apply_fn, 2) do
+    base = to_base(rewriter)
+
+    plan =
+      Enum.flat_map(items, fn item ->
+        case collect_fn.(item) do
+          nil -> []
+          list when is_list(list) -> list
+          single -> [single]
+        end
+      end)
+
+    Enum.each(plan, &apply_fn.(&1, base))
+    length(plan)
+  end
+
+  @doc """
+  Evaluates a deferred `Beaver.MLIR.IRBatch.Expressions` tree (or raw `MLIR.Value` / nested list /
+  tuple) directly at `rewriter`'s current insertion point, returning the emitted `MLIR.Value`(s).
+
+  Allows the same `IRBatch.Expressions` combinators to be shared seamlessly between offline
+  `IRBatch.Builder` construction and in-place `RewriterBase` lowering/rewriting.
+  """
+  @spec emit_expr(rewriter_like(), anchor(), term()) :: term()
+  def emit_expr(rewriter, anchor, expr) do
+    base = to_base(rewriter)
+    do_emit_expr(base, anchor, expr)
+  end
+
+  @expr_predicates Map.new(Enum.with_index(~w(eq ne slt sle sgt sge ult ule ugt uge)a))
+
+  defp do_emit_expr(_base, _anchor, %Value{} = value), do: value
+
+  defp do_emit_expr(base, anchor, {MLIR.IRBatch.Builder, :constant, [type, value]}) do
+    emit(base, anchor, "arith.constant", [value: {type, value}], [type])
+  end
+
+  defp do_emit_expr(base, anchor, {MLIR.IRBatch.Builder, :binary, [op, operands, type]}) do
+    vals = Enum.map(operands, &do_emit_expr(base, anchor, &1))
+    emit(base, anchor, "arith.#{op}", vals, [type])
+  end
+
+  defp do_emit_expr(base, anchor, {MLIR.IRBatch.Builder, :compare, [pred, lhs, rhs]}) do
+    lv = do_emit_expr(base, anchor, lhs)
+    rv = do_emit_expr(base, anchor, rhs)
+    emit(base, anchor, "arith.cmpi", [lv, rv, predicate: {:i64, Map.fetch!(@expr_predicates, pred)}], [:i1])
+  end
+
+  defp do_emit_expr(base, anchor, {MLIR.IRBatch.Builder, :call, [symbol, operands, result_types]}) do
+    vals = Enum.map(operands, &do_emit_expr(base, anchor, &1))
+    emit(base, anchor, "func.call", vals ++ [callee: {:symbol, symbol}], result_types)
+  end
+
+  defp do_emit_expr(base, anchor, {MLIR.IRBatch.Builder, :value, [op_name, operands, type, attrs]}) do
+    vals = Enum.map(operands, &do_emit_expr(base, anchor, &1))
+    emit(base, anchor, op_name, vals ++ attrs, [type])
+  end
+
+  defp do_emit_expr(base, anchor, list) when is_list(list), do: Enum.map(list, &do_emit_expr(base, anchor, &1))
+
+  defp do_emit_expr(base, anchor, tuple) when is_tuple(tuple) do
+    tuple |> Tuple.to_list() |> Enum.map(&do_emit_expr(base, anchor, &1)) |> List.to_tuple()
+  end
+
+  defp do_emit_expr(_base, _anchor, other), do: other
+
+  @doc "Converts any rewriter handle (`RewriterBase`, `PatternRewriter`, or `ConversionPatternRewriter`) to `RewriterBase`."
+  @spec to_base(rewriter_like()) :: t()
+  def to_base(%__MODULE__{} = base), do: base
+  def to_base(%MLIR.PatternRewriter{} = rw), do: MLIR.PatternRewriter.as_base(rw)
+  def to_base(%MLIR.ConversionPatternRewriter{} = rw), do: MLIR.ConversionPatternRewriter.as_base(rw)
   defp resolve_anchor!(%Operation{} = op), do: {MLIR.context(op), Operation.location(op)}
   defp resolve_anchor!(%MLIR.Location{} = loc), do: {MLIR.context(loc), loc}
   defp resolve_anchor!({%MLIR.Context{} = ctx, %MLIR.Location{} = loc}), do: {ctx, loc}

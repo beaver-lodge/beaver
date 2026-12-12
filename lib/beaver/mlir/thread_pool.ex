@@ -63,7 +63,7 @@ defmodule Beaver.MLIR.ThreadPool do
   def close(owner \\ @default_name), do: GenServer.call(owner, :close)
   @impl GenServer
   def init(opts) do
-    concurrency = Keyword.get(opts, :concurrency, System.schedulers_online())
+    concurrency = Keyword.get_lazy(opts, :concurrency, &Beaver.Parallel.default_concurrency/0)
 
     unless is_integer(concurrency) and concurrency > 0,
       do: raise(ArgumentError, ":concurrency must be a positive integer")
