@@ -157,7 +157,7 @@ defmodule Beaver.MLIR.Type do
 
   def opaque(dialect_namespace, type_data, opts \\ []) do
     Deferred.from_opts(opts, fn ctx ->
-      mlirOpaqueTypeGet(ctx, StringRef.create(dialect_namespace), StringRef.create(type_data))
+      mlirOpaqueTypeGet(ctx, StringRef.arg(dialect_namespace), StringRef.arg(type_data))
     end)
   end
 

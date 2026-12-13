@@ -1,6 +1,3 @@
-alias Beaver.MLIR.{Block, Operation, Value}
-alias Beaver.Native
-
 for {module, prefix, verb} <- [
       {Beaver.MLIR.DominanceInfo, "DominanceInfo", "dominates"},
       {Beaver.MLIR.PostDominanceInfo, "PostDominanceInfo", "post_dominates"}
@@ -11,10 +8,10 @@ for {module, prefix, verb} <- [
     analysis must not outlive its IR or context. Use `with_info/2` for scoped access or call `destroy/1` explicitly.
     After mutating the analyzed IR, call `invalidate/1` before issuing another query.
     """
-    alias Beaver.MLIR
-    alias Beaver.MLIR.CAPI
+    alias Beaver.MLIR.{Block, CAPI, Operation}
+    alias Beaver.Native
     use Kinda.ResourceKind, raw_module: Beaver.MLIR.CAPI.Raw, codec: Native
-    @type analyzed_ir() :: MLIR.Module.t() | Operation.t()
+    @type analyzed_ir() :: Beaver.MLIR.Module.t() | Operation.t()
     @doc "Creates an owned analysis for an operation or module."
     @spec create(analyzed_ir()) :: t()
     def create(ir), do: ir |> Operation.from_module() |> CAPI.unquote(:"mlir#{prefix}Create")()
@@ -47,6 +44,9 @@ for {module, prefix, verb} <- [
     end
 
     if module == Beaver.MLIR.DominanceInfo do
+      alias Beaver.MLIR
+      alias Beaver.MLIR.Value
+
       @doc "Returns whether a value dominates an operation."
       @spec value_dominates?(t(), Value.t(), Operation.t()) :: boolean()
       def value_dominates?(%__MODULE__{} = info, %Value{} = value, %Operation{} = op),
@@ -86,7 +86,7 @@ for {module, prefix, verb} <- [
           pairs = CAPI.beaver_raw_batch_live_out(func.ref, Enum.map(blocks, & &1.ref), Enum.map(values, & &1.ref))
           by_block = Enum.group_by(pairs, &elem(&1, 0), &elem(&1, 1))
 
-          for bi <- 0..(length(blocks) - 1) do
+          for bi <- 0..(length(blocks) - 1)//1 do
             by_block |> Map.get(bi, []) |> Enum.sort() |> Enum.map(&elem(vals, &1))
           end
         end

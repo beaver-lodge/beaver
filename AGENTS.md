@@ -28,3 +28,23 @@ Rules for AI agents working in this repository.
   adding shell scripts.
 - Shell scripts are acceptable only as thin compatibility wrappers or when the
   command boundary is inherently shell-native.
+
+## Resource Isolation (`systemd` / cgroup v2)
+
+All resource-intensive tasks — including CMake/Zig/LLVM NIF builds, parallel
+MLIR/LLVM compilation tests, and LTO benchmarks — **MUST** run inside a bounded
+`systemd` user cgroup v2 scope to avoid freezing the host:
+
+```bash
+systemd-run --user --scope \
+  -p CPUQuota=400% \
+  -p MemoryHigh=8G \
+  -p MemoryMax=10G \
+  -p MemorySwapMax=1G \
+  -p TasksMax=256 \
+  -- nice -n 10 <command>
+```
+
+Pair with `BEAVER_MAX_CONCURRENCY=2` (or `4` for light tests) and
+`CMAKE_BUILD_PARALLEL_LEVEL=4`, and avoid running multiple heavy builds
+concurrently.

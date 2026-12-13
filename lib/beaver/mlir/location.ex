@@ -55,7 +55,7 @@ defmodule Beaver.MLIR.Location do
     name = Keyword.fetch!(opts, :name)
     line = Keyword.fetch!(opts, :line)
     column = Keyword.get(opts, :column) || 0
-    Deferred.from_opts(opts, &CAPI.mlirLocationFileLineColGet(&1, StringRef.create(name), line, column))
+    Deferred.from_opts(opts, &CAPI.mlirLocationFileLineColGet(&1, StringRef.arg(name), line, column))
   end
 
   @doc "Creates a source range with all coordinates required, preventing silent truncation."
@@ -68,7 +68,7 @@ defmodule Beaver.MLIR.Location do
     end_column = Keyword.fetch!(opts, :end_column)
 
     Deferred.from_opts(opts, fn ctx ->
-      CAPI.mlirLocationFileLineColRangeGet(ctx, StringRef.create(name), start_line, start_column, end_line, end_column)
+      CAPI.mlirLocationFileLineColRangeGet(ctx, StringRef.arg(name), start_line, start_column, end_line, end_column)
     end)
   end
 
@@ -92,14 +92,14 @@ defmodule Beaver.MLIR.Location do
   @spec named(String.Chars.t(), Deferred.opts()) :: Deferred.contextual(t())
   def named(name, opts) when is_list(opts) do
     Deferred.from_opts(opts, fn ctx ->
-      CAPI.mlirLocationNameGet(ctx, StringRef.create(name), CAPI.mlirLocationUnknownGet(ctx))
+      CAPI.mlirLocationNameGet(ctx, StringRef.arg(name), CAPI.mlirLocationUnknownGet(ctx))
     end)
   end
 
   @spec named(String.Chars.t(), source(), Deferred.opts()) :: Deferred.contextual(t())
   def named(name, child, opts \\ []) do
     opts = infer_context(opts, [child])
-    Deferred.from_opts(opts, fn ctx -> CAPI.mlirLocationNameGet(ctx, StringRef.create(name), resolve(child, ctx)) end)
+    Deferred.from_opts(opts, fn ctx -> CAPI.mlirLocationNameGet(ctx, StringRef.arg(name), resolve(child, ctx)) end)
   end
 
   @doc "Creates a call site from callee and caller locations, operations, values or deferred equivalents."

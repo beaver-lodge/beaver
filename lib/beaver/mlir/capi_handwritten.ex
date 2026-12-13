@@ -36,7 +36,7 @@ defmodule Beaver.MLIR.CAPI.Handwritten do
         unranked_memref_descriptor_deallocate_with_c unranked_memref_descriptor_deallocate_with_enif
         unranked_memref_descriptor_empty unranked_memref_descriptor_get_offset unranked_memref_descriptor_get_rank
         unranked_memref_descriptor_get_sizes unranked_memref_descriptor_get_strides
-        value_identity block_identity op_identity op_name
+        value_identity block_identity op_identity context_identity op_name
         value_is_result value_is_argument value_owner value_owner_block value_parent_block
         value_type_string type_to_string_fast attr_value
         block_ops block_args block_first_op block_terminator

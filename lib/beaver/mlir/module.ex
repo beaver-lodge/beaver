@@ -11,7 +11,7 @@ defmodule Beaver.MLIR.Module do
     Deferred.from_opts(
       opts,
       fn ctx ->
-        {module, diagnostics} = Beaver.Execution.run(ctx, :parse, {MLIR.StringRef.create(str).ref})
+        {module, diagnostics} = Beaver.Execution.run(ctx, :parse, {str})
         if MLIR.null?(module), do: {:error, diagnostics}, else: {:ok, module}
       end
     )

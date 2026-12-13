@@ -137,6 +137,11 @@ pub fn op_identity(env: beam.env, _: c_int, args: [*c]const beam.term) !beam.ter
     return beam.make_u64(env, @intFromPtr(op.ptr));
 }
 
+pub fn context_identity(env: beam.env, _: c_int, args: [*c]const beam.term) !beam.term {
+    const ctx = try m.Context.resource.fetch(env, args[0]);
+    return beam.make_u64(env, @intFromPtr(ctx.ptr));
+}
+
 pub fn op_name(env: beam.env, _: c_int, args: [*c]const beam.term) !beam.term {
     const op = try m.Operation.resource.fetch(env, args[0]);
     const sr = c.mlirIdentifierStr(c.mlirOperationGetName(op));
@@ -617,6 +622,7 @@ pub const nifs = .{
     prelude.beaverRawNIF(@This(), "value_identity", 1),
     prelude.beaverRawNIF(@This(), "block_identity", 1),
     prelude.beaverRawNIF(@This(), "op_identity", 1),
+    prelude.beaverRawNIF(@This(), "context_identity", 1),
     prelude.beaverRawNIF(@This(), "op_name", 1),
     prelude.beaverRawNIF(@This(), "value_is_result", 1),
     prelude.beaverRawNIF(@This(), "value_is_argument", 1),

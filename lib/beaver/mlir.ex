@@ -131,13 +131,14 @@ defmodule Beaver.MLIR do
   end
 
   @doc """
-  Returns an opaque integer identity key for an MLIR `Value`, `Block`, or `Operation` suitable for
-  use in `Map` keys and `MapSet` membership checks.
+  Returns an opaque integer identity key for an MLIR `Value`, `Block`, `Operation`, or `Context`
+  suitable for use in `Map` keys, `Registry` keys, and `MapSet` membership checks.
   """
-  @spec identity(Value.t() | Block.t() | Operation.t()) :: non_neg_integer()
+  @spec identity(Value.t() | Block.t() | Operation.t() | MLIR.Context.t()) :: non_neg_integer()
   def identity(%Value{ref: ref}), do: CAPI.beaver_raw_value_identity(ref)
   def identity(%Block{ref: ref}), do: CAPI.beaver_raw_block_identity(ref)
   def identity(%Operation{ref: ref}), do: CAPI.beaver_raw_op_identity(ref)
+  def identity(%MLIR.Context{ref: ref}), do: CAPI.beaver_raw_context_identity(ref)
 
   @type nullable() ::
           Attribute.t()

@@ -147,7 +147,7 @@ defmodule Beaver.MLIR.Operation do
   @spec deep_fingerprint(__MODULE__.t() | MLIR.Module.t(), String.t()) :: non_neg_integer()
   def deep_fingerprint(op_or_module, ignore_root_attr \\ "") do
     op = from_module(op_or_module)
-    beaverOperationDeepFingerprint(op, MLIR.StringRef.create(ignore_root_attr)) |> Native.to_term()
+    beaverOperationDeepFingerprint(op, StringRef.arg(ignore_root_attr)) |> Native.to_term()
   end
 
   defp encode_equivalence_options(opts) do
@@ -222,12 +222,12 @@ defmodule Beaver.MLIR.Operation do
   @doc "Returns whether the operation schema declares an inherent attribute name."
   @spec inherent_attribute?(t(), String.t() | atom()) :: boolean()
   def inherent_attribute?(%__MODULE__{} = op, name),
-    do: beaverOperationHasInherentAttributeByName(op, StringRef.create(name)) |> Native.to_term()
+    do: beaverOperationHasInherentAttributeByName(op, StringRef.arg(name)) |> Native.to_term()
 
   @doc "Returns an attached inherent attribute, or `nil` when it is absent."
   @spec inherent_attribute(t(), String.t() | atom()) :: Attribute.t() | nil
   def inherent_attribute(%__MODULE__{} = op, name),
-    do: op |> beaverOperationGetInherentAttributeByName(StringRef.create(name)) |> nil_if_null()
+    do: op |> beaverOperationGetInherentAttributeByName(StringRef.arg(name)) |> nil_if_null()
 
   @doc "Sets an attribute declared by the operation schema."
   @spec put_inherent_attribute(t(), String.t() | atom(), term()) :: :ok
@@ -237,7 +237,7 @@ defmodule Beaver.MLIR.Operation do
 
     mlirOperationSetInherentAttributeByName(
       op,
-      StringRef.create(name),
+      StringRef.arg(name),
       Beaver.Deferred.resolve(value, MLIR.context(op))
     )
   end
@@ -245,7 +245,7 @@ defmodule Beaver.MLIR.Operation do
   @doc "Returns a discardable metadata attribute, or `nil` when it is absent."
   @spec discardable_attribute(t(), String.t() | atom()) :: Attribute.t() | nil
   def discardable_attribute(%__MODULE__{} = op, name),
-    do: op |> mlirOperationGetDiscardableAttributeByName(StringRef.create(name)) |> nil_if_null()
+    do: op |> mlirOperationGetDiscardableAttributeByName(StringRef.arg(name)) |> nil_if_null()
 
   @doc "Sets discardable metadata, rejecting names owned by the operation schema."
   @spec put_discardable_attribute(t(), String.t() | atom(), term()) :: :ok
@@ -255,7 +255,7 @@ defmodule Beaver.MLIR.Operation do
 
     mlirOperationSetDiscardableAttributeByName(
       op,
-      StringRef.create(name),
+      StringRef.arg(name),
       Beaver.Deferred.resolve(value, MLIR.context(op))
     )
   end

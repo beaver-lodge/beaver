@@ -47,8 +47,6 @@ defmodule Beaver.MLIR.Diagnostic do
     {"#{str}\n#{indent}at #{loc}: #{formatted_message}", level + 1}
   end
 
-  def emit(ctx, msg) do
-    msg_str = MLIR.StringRef.create(msg) |> MLIR.StringRef.data()
-    CAPI.mlirEmitError(ctx, msg_str)
-  end
+  def emit(ctx, msg),
+    do: MLIR.StringRef.with_ref(msg, &CAPI.mlirEmitError(ctx, MLIR.StringRef.data(&1)))
 end

@@ -48,7 +48,7 @@ defmodule Beaver.MLIR.SymbolTable do
   end
 
   @doc "Looks up a symbol with the given name in the symbol table."
-  def lookup(symbol_table, name), do: mlirSymbolTableLookup(symbol_table, StringRef.create(name))
+  def lookup(symbol_table, name), do: mlirSymbolTableLookup(symbol_table, StringRef.arg(name))
 
   @doc """
   Finds or creates a declaration in the enclosing symbol table. Options: `:op` (`"func.func"`),
@@ -83,6 +83,17 @@ defmodule Beaver.MLIR.SymbolTable do
 
   @doc "Checks all existing declarations against signatures without changing the module. Missing symbols are allowed."
   def check_declarations!(module, signatures), do: declarations(module, signatures, [], false)
+
+  @doc "Returns the subset of `symbols` not currently declared in `module`'s symbol table."
+  def missing_symbols(_module, []), do: []
+
+  def missing_symbols(module, symbols) when is_list(symbols) do
+    root = symbol_root(module)
+
+    Operation.with_symbol_table(root, fn st ->
+      for name <- Enum.uniq(symbols), clean = clean_name(name), MLIR.null?(lookup(st, clean)), do: clean
+    end)
+  end
 
   @doc "Checks every signature before inserting missing declarations; returns module. Accepts types or textual type pairs."
   def ensure_declarations!(module, signatures, opts \\ []), do: declarations(module, signatures, opts, true)

@@ -34,18 +34,18 @@ defmodule Beaver.MLIR.ExecutionEngine do
     enable_pic = Keyword.get(opts, :enable_pic, false)
     debug_info = Keyword.get(opts, :debug_info, false)
     module = if debug_info, do: Beaver.MLIR.Debug.attach_llvm_scopes!(module), else: module
-    shared_lib_paths_ptr = shared_lib_paths |> Enum.map(&StringRef.create/1) |> Native.array(StringRef)
-
     {jit, diagnostics} =
-      mlirExecutionEngineCreateWithDiagnostics(
-        MLIR.context(module),
-        module,
-        opt_level,
-        length(shared_lib_paths),
-        shared_lib_paths_ptr,
-        object_dump,
-        enable_pic
-      )
+      StringRef.with_array(shared_lib_paths, fn shared_lib_paths_ptr ->
+        mlirExecutionEngineCreateWithDiagnostics(
+          MLIR.context(module),
+          module,
+          opt_level,
+          length(shared_lib_paths),
+          shared_lib_paths_ptr,
+          object_dump,
+          enable_pic
+        )
+      end)
 
     if MLIR.null?(jit),
       do: raise(ArgumentError, MLIR.Diagnostic.format(diagnostics, "Execution engine creation failed"))
@@ -64,7 +64,7 @@ defmodule Beaver.MLIR.ExecutionEngine do
       timed(fn ->
         Native.apply_dirty(
           :mlirExecutionEngineInvokePacked,
-          [jit, StringRef.create(symbol), Native.array(arg_ptr_list ++ return_ptr, Native.OpaquePtr, mut: true)],
+          [jit, StringRef.arg(symbol), Native.array(arg_ptr_list ++ return_ptr, Native.OpaquePtr, mut: true)],
           opts[:dirty]
         )
       end)
@@ -95,14 +95,14 @@ defmodule Beaver.MLIR.ExecutionEngine do
     function =
       if Keyword.get(opts, :packed, false), do: :mlirExecutionEngineLookupPacked, else: :mlirExecutionEngineLookup
 
-    apply(CAPI, function, [jit, StringRef.create(symbol)])
+    apply(CAPI, function, [jit, StringRef.arg(symbol)])
   end
 
   @doc "Register a native pointer under a symbol name."
   @spec register_symbol(t(), String.t() | StringRef.t(), Native.OpaquePtr.t()) :: t()
   def register_symbol(jit, symbol, pointer) do
     clean_symbol = symbol |> to_string() |> String.trim_leading("@")
-    mlirExecutionEngineRegisterSymbol(jit, StringRef.create(clean_symbol), pointer)
+    mlirExecutionEngineRegisterSymbol(jit, clean_symbol, pointer)
     jit
   end
 
@@ -128,7 +128,7 @@ defmodule Beaver.MLIR.ExecutionEngine do
   def lookup_library_symbol(library_path, symbol_name) do
     lib_str = if library_path, do: Path.expand(library_path), else: ""
     sym_str = symbol_name |> to_string() |> String.trim_leading("@")
-    ptr = beaverDynamicLibrarySearchForAddressOfSymbol(StringRef.create(lib_str), StringRef.create(sym_str))
+    ptr = beaverDynamicLibrarySearchForAddressOfSymbol(lib_str, sym_str)
     if Native.to_term(ptr) == 0, do: :error, else: {:ok, ptr}
   end
 
@@ -183,7 +183,7 @@ defmodule Beaver.MLIR.ExecutionEngine do
   def emit_object!(jit, path) do
     path = Path.expand(path)
     path |> Path.dirname() |> File.mkdir_p!()
-    mlirExecutionEngineDumpToObjectFile(jit, StringRef.create(path))
+    mlirExecutionEngineDumpToObjectFile(jit, path)
 
     if File.regular?(path),
       do: path,

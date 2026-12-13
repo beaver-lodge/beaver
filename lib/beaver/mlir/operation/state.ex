@@ -28,14 +28,14 @@ defmodule Beaver.MLIR.Operation.State do
       for {k, v} <- attr_kw do
         attr =
           case v do
-            v when is_binary(v) -> CAPI.mlirAttributeParseGet(ctx, StringRef.create(v))
+            v when is_binary(v) -> CAPI.mlirAttributeParseGet(ctx, v)
             %Type{} = type -> Beaver.MLIR.Attribute.type(type)
             %Beaver.MLIR.Attribute{} -> v
             _ -> raise "attribute not supported: #{inspect({k, v})}"
           end
 
         if MLIR.null?(attr), do: raise("attribute can't be null, #{inspect({k, v})}")
-        CAPI.mlirNamedAttributeGet(CAPI.mlirIdentifierGet(ctx, StringRef.create(Atom.to_string(k))), attr)
+        CAPI.mlirNamedAttributeGet(CAPI.mlirIdentifierGet(ctx, Atom.to_string(k)), attr)
       end
 
     add(state, attr_list, MLIR.NamedAttribute, :mlirOperationStateAddAttributes)
@@ -54,7 +54,7 @@ defmodule Beaver.MLIR.Operation.State do
       types
       |> Enum.map(&Deferred.resolve(&1, context))
       |> Enum.map(fn
-        t when is_binary(t) -> CAPI.mlirTypeParseGet(context, StringRef.create(t))
+        t when is_binary(t) -> CAPI.mlirTypeParseGet(context, t)
         %Type{} = t -> t
       end)
 
@@ -82,9 +82,10 @@ defmodule Beaver.MLIR.Operation.State do
   @doc "Creates a new operation state in MLIR CAPI."
   def create(%Changeset{} = changeset) do
     changeset = changeset |> Changeset.reorder_operands() |> prepare()
+    ctx = changeset.context || MLIR.context(changeset.location)
 
-    changeset.name
-    |> StringRef.create()
+    CAPI.mlirIdentifierGet(ctx, StringRef.arg(changeset.name))
+    |> CAPI.mlirIdentifierStr()
     |> CAPI.mlirOperationStateGet(changeset.location)
     |> add_attributes(changeset.attributes)
     |> add(changeset.operands, MLIR.Value, :mlirOperationStateAddOperands)

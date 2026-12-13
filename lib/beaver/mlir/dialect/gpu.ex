@@ -37,7 +37,7 @@ defmodule Beaver.MLIR.Dialect.GPU do
     Deferred.from_opts(opts, fn ctx ->
       location = MLIR.Location.unknown(ctx: ctx)
       target = Deferred.resolve(target, ctx)
-      object_attribute = CAPI.beaverGPUObjectAttrGet(target, format, StringRef.create(object))
+      object_attribute = CAPI.beaverGPUObjectAttrGet(target, format, object)
 
       operation =
         %Changeset{name: "gpu.binary", context: ctx, location: location}
@@ -91,7 +91,7 @@ defmodule Beaver.MLIR.Dialect.GPU do
   end
 
   defp configure_rocdl_target(target, arch, wavesize) do
-    configured = CAPI.beaverROCDLTargetAttrConfigure(target, StringRef.create(arch), wavesize)
+    configured = CAPI.beaverROCDLTargetAttrConfigure(target, StringRef.arg(arch), wavesize)
     if MLIR.null?(configured), do: raise(ArgumentError, "invalid or conflicting ROCDL arch, wavesize or features")
     configured
   end

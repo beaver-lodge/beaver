@@ -60,13 +60,11 @@ defmodule Beaver.MLIR.Debug do
       iex> Beaver.MLIR.Debug.set_debug_type(~w[pass-manager dialect-conversion])
       :ok
   """
-  def set_debug_type(type) when is_binary(type) do
-    type_str = StringRef.create(type) |> StringRef.data()
-    mlirSetGlobalDebugType(type_str)
-  end
+  def set_debug_type(type) when is_binary(type),
+    do: StringRef.with_ref(type, &mlirSetGlobalDebugType(StringRef.data(&1)))
 
   def set_debug_type(types) when is_list(types),
-    do: types |> Enum.map(&StringRef.create/1) |> Native.array(StringRef) |> beaverSetGlobalDebugTypes(length(types))
+    do: StringRef.with_array(types, &beaverSetGlobalDebugTypes(&1, length(types)))
 
   @doc """
   Check if a specific debug type is currently enabled.
@@ -76,10 +74,8 @@ defmodule Beaver.MLIR.Debug do
       iex> Beaver.MLIR.Debug.is_current_debug_type?("pass-manager")
       true
   """
-  def is_current_debug_type?(type) when is_binary(type) do
-    type_str = StringRef.create(type) |> StringRef.data()
-    mlirIsCurrentDebugType(type_str) |> Native.to_term()
-  end
+  def is_current_debug_type?(type) when is_binary(type),
+    do: StringRef.with_ref(type, &(mlirIsCurrentDebugType(StringRef.data(&1)) |> Native.to_term()))
 
   @doc """
   Attach a `DISubprogramAttr` debug scope to every `llvm.func` in the module.
