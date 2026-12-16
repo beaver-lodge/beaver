@@ -79,10 +79,10 @@ defmodule Beaver.MLIR.Trait do
     do: [{Registry, keys: :unique, name: @definition_registry}, {Registry, keys: :duplicate, name: @context_registry}]
 
   @doc false
-  def release_context(%Context{ref: context_ref}) do
+  def release_context(%Context{} = ctx) do
     if Process.whereis(@context_registry) do
-      entries = Registry.lookup(@context_registry, context_ref)
-      MLIR.ExternalInterface.release_context(%Context{ref: context_ref}, @context_registry)
+      entries = Registry.lookup(@context_registry, MLIR.identity(ctx))
+      MLIR.ExternalInterface.release_context(ctx, @context_registry)
       entries |> Enum.filter(&(elem(&1, 1) == :definition)) |> Enum.each(fn {pid, _kind} -> stop_definition(pid) end)
     end
 
@@ -115,12 +115,11 @@ defmodule Beaver.MLIR.Trait do
     else
       {create, _type_id} = definition!(trait)
       dynamic_trait = apply(CAPI, create, [])
-      operation_name_ref = StringRef.create(op_name)
-      attached? = CAPI.mlirDynamicOpTraitAttach(dynamic_trait, operation_name_ref, ctx) |> Native.to_term()
+      attached? = CAPI.mlirDynamicOpTraitAttach(dynamic_trait, op_name, ctx) |> Native.to_term()
       # mlirDynamicOpTraitAttach consumes the trait on both success and
       # failure. A false result can be an idempotent concurrent attachment, so
       # inspect the registered operation again without destroying the pointer.
-      if attached? or has?(ctx, operation_name_ref, trait),
+      if attached? or has?(ctx, op_name, trait),
         do: :ok,
         else: raise(ArgumentError, "failed to attach #{inspect(trait)} to dynamic operation #{op_name}")
     end
@@ -233,19 +232,14 @@ defmodule Beaver.MLIR.Trait do
     do: raise(ArgumentError, "custom trait callbacks must be a keyword list, got: #{inspect(callbacks)}")
 
   defp has_type_id?(ctx, op_name, type_id) do
-    op_name =
-      case op_name do
-        %StringRef{} -> op_name
-        name when is_binary(name) -> StringRef.create(name)
-      end
-
-    CAPI.mlirOperationNameHasTrait(op_name, type_id, ctx) |> Native.to_term()
+    CAPI.mlirOperationNameHasTrait(StringRef.arg(op_name), type_id, ctx) |> Native.to_term()
   end
 
-  defp definition_server(%Context{ref: context_ref}) do
-    name = {:via, Registry, {@definition_registry, context_ref}}
+  defp definition_server(%Context{} = ctx) do
+    ctx_id = MLIR.identity(ctx)
+    name = {:via, Registry, {@definition_registry, ctx_id}}
 
-    case GenServer.start(DefinitionServer, {context_ref, @context_registry}, name: name) do
+    case GenServer.start(DefinitionServer, {ctx_id, @context_registry}, name: name) do
       {:ok, pid} -> pid
       {:error, {:already_started, pid}} -> pid
       {:error, reason} -> raise "failed to start trait definition registry: #{inspect(reason)}"

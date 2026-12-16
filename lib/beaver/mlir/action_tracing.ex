@@ -80,7 +80,7 @@ defmodule Beaver.MLIR.ActionTracing do
   def release_context(ctx), do: MLIR.ExternalInterface.release_context(ctx, @registry)
   @impl true
   def init(state) do
-    {:ok, _} = Registry.register(@registry, state.context.ref, :attachment)
+    {:ok, _} = Registry.register(@registry, MLIR.identity(state.context), :attachment)
     if state.drain_interval_ms, do: Process.send_after(self(), :drain_timer, state.drain_interval_ms)
     {:ok, state}
   end

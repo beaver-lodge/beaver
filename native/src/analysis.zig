@@ -267,6 +267,72 @@ pub fn batch_live_out(env: beam.env, _: c_int, args: [*c]const beam.term) !beam.
     }
     return beam.make_term_list(env, collector.entries.items);
 }
+const RepairErrorCollector = struct {
+    message: std.array_list.Managed(u8) = .init(beam.allocator),
+    fn collect(msg: c.MlirStringRef, user_data: ?*anyopaque) callconv(.c) void {
+        const self: *@This() = @ptrCast(@alignCast(user_data orelse return));
+        if (msg.data == null or msg.length == 0) return;
+        self.message.appendSlice(msg.data[0..msg.length]) catch {};
+    }
+};
+pub fn safepoint_repair_dominance(env: beam.env, _: c_int, args: [*c]const beam.term) !beam.term {
+    const func_op = try m.Operation.resource.fetch(env, args[0]);
+    const count = try beam.get_list_length(env, args[1]);
+    const promote_threshold = try beam.get(usize, env, args[2]);
+    const slot_attr = try string_ref.get_binary_as_string_ref(env, args[3]);
+    const paths = try beam.allocator.alloc(c.BeaverRestorePath, count);
+    defer beam.allocator.free(paths);
+    var hot_bufs = std.array_list.Managed([]m.Value.T).init(beam.allocator);
+    defer {
+        for (hot_bufs.items) |buf| beam.allocator.free(buf);
+        hot_bufs.deinit();
+    }
+    var cold_bufs = std.array_list.Managed([]m.Value.T).init(beam.allocator);
+    defer {
+        for (cold_bufs.items) |buf| beam.allocator.free(buf);
+        cold_bufs.deinit();
+    }
+    var rest = args[1];
+    for (0..count) |i| {
+        const entry = try beam.get_head_and_iter(env, &rest);
+        const fields = try tuple(env, entry, 3);
+        const block = try m.Block.resource.fetch(env, fields[0]);
+        const hot = try Range(m.Value).decode(env, fields[1], beam.allocator);
+        hot_bufs.append(hot) catch |err| {
+            beam.allocator.free(hot);
+            return err;
+        };
+        const cold = try Range(m.Value).decode(env, fields[2], beam.allocator);
+        cold_bufs.append(cold) catch |err| {
+            beam.allocator.free(cold);
+            return err;
+        };
+        if (hot.len != cold.len) return error.RestorePairLengthMismatch;
+        paths[i] = .{
+            .block = block,
+            .hot = hot.ptr,
+            .cold = cold.ptr,
+            .count = hot.len,
+        };
+    }
+    var repaired_count: usize = 0;
+    var err_collector = RepairErrorCollector{};
+    defer err_collector.message.deinit();
+    if (!c.beaverRepairSSADominance(
+        func_op,
+        paths.ptr,
+        paths.len,
+        promote_threshold,
+        slot_attr,
+        &repaired_count,
+        RepairErrorCollector.collect,
+        &err_collector,
+    )) {
+        const msg = if (err_collector.message.items.len > 0) err_collector.message.items else "SSA dominance repair failed";
+        return beam.make_error_binary(env, msg);
+    }
+    return beam.make_ok_term(env, beam.make_u64(env, repaired_count));
+}
 pub fn open(env: beam.env) void {
     Resource.open(env);
 }
@@ -277,6 +343,7 @@ pub const nifs = .{
     prelude.beaverRawNIFDirtyCPU(@This(), "analysis_mutation", 2),
     prelude.beaverRawNIFDirtyCPU(@This(), "safepoint_analyze", 3),
     prelude.beaverRawNIFDirtyCPU(@This(), "safepoint_lower_resumable", 5),
+    prelude.beaverRawNIFDirtyCPU(@This(), "safepoint_repair_dominance", 4),
     prelude.beaverRawNIFDirtyCPU(@This(), "find_non_dominating_uses", 1),
     prelude.beaverRawNIFDirtyCPU(@This(), "batch_live_out", 3),
 };

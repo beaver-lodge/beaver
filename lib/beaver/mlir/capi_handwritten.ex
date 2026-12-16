@@ -7,6 +7,7 @@ defmodule Beaver.MLIR.CAPI.Handwritten do
         execution_worker execution_dirty execution_auto
         type_converter_add_conversion_map conversion_populate_structural
         type_converter_reply_callback type_converter_reply_types type_converter_reply_values optimization_remarks_attach
+        safepoint_repair_dominance
       )}, {2, ~w(
         analysis_invalidate analysis_mutation transform_prepare pdl_pattern_add
         callback_reply cuda_module_get_function cuda_memcpy_htod cuda_memcpy_dtoh
@@ -36,7 +37,7 @@ defmodule Beaver.MLIR.CAPI.Handwritten do
         unranked_memref_descriptor_deallocate_with_c unranked_memref_descriptor_deallocate_with_enif
         unranked_memref_descriptor_empty unranked_memref_descriptor_get_offset unranked_memref_descriptor_get_rank
         unranked_memref_descriptor_get_sizes unranked_memref_descriptor_get_strides
-        value_identity block_identity op_identity op_name
+        value_identity block_identity op_identity context_identity op_name
         value_is_result value_is_argument value_owner value_owner_block value_parent_block
         value_type_string type_to_string_fast attr_value
         block_ops block_args block_first_op block_terminator

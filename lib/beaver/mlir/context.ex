@@ -270,11 +270,11 @@ defmodule Beaver.MLIR.Context do
   def terminator?(%__MODULE__{} = ctx, op), do: MLIR.Trait.has?(ctx, op, :terminator)
 
   def implements_interface?(ctx, op, interface_id),
-    do: mlirOperationImplementsInterfaceStatic(StringRef.create(op), ctx, interface_id) |> Native.to_term()
+    do: mlirOperationImplementsInterfaceStatic(StringRef.arg(op), ctx, interface_id) |> Native.to_term()
 
   def infer_type?(%__MODULE__{} = ctx, op),
-    do: implements_interface?(ctx, StringRef.create(op), mlirInferTypeOpInterfaceTypeID())
+    do: implements_interface?(ctx, StringRef.arg(op), mlirInferTypeOpInterfaceTypeID())
 
   def infer_shaped?(%__MODULE__{} = ctx, op),
-    do: implements_interface?(ctx, StringRef.create(op), mlirInferShapedTypeOpInterfaceTypeID())
+    do: implements_interface?(ctx, StringRef.arg(op), mlirInferShapedTypeOpInterfaceTypeID())
 end

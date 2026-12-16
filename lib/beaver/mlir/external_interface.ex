@@ -29,9 +29,9 @@ defmodule Beaver.MLIR.ExternalInterface do
   @doc false
   def global_registrar_child_specs, do: [{Registry, keys: :duplicate, name: @registry}]
   @doc false
-  def release_context(%Context{ref: context_ref}, registry \\ @registry) do
+  def release_context(%Context{} = ctx, registry \\ @registry) do
     if Process.whereis(registry) do
-      for {pid, :attachment} <- Registry.lookup(registry, context_ref) do
+      for {pid, :attachment} <- Registry.lookup(registry, MLIR.identity(ctx)) do
         try do
           GenServer.call(pid, :context_destroyed)
         catch
@@ -89,7 +89,7 @@ defmodule Beaver.MLIR.ExternalInterface do
 
   @impl true
   def init({ctx, registry, attachment, register, dispatch}) do
-    {:ok, _} = Registry.register(registry, ctx.ref, :attachment)
+    {:ok, _} = Registry.register(registry, MLIR.identity(ctx), :attachment)
     {id, native_owner} = register.()
     attachment = %{attachment | pid: self(), id: id}
     {:ok, %{context: ctx, attachment: attachment, native_owner: native_owner, dispatch: dispatch}}

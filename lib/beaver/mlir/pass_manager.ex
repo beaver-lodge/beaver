@@ -24,7 +24,7 @@ defmodule Beaver.MLIR.PassManager do
       !!Keyword.get(opts, :after_only_on_change, false),
       !!Keyword.get(opts, :after_only_on_failure, false),
       CAPI.mlirOpPrintingFlagsCreate(),
-      MLIR.StringRef.create(Keyword.get(opts, :tree_printing_path, ""))
+      MLIR.StringRef.arg(Keyword.get(opts, :tree_printing_path, ""))
     )
   end
 

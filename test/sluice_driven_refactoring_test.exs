@@ -727,6 +727,422 @@ defmodule Beaver.SluiceDrivenRefactoringTest do
     end
   end
 
+  describe "9. Unified Safepoint dominance repair, diamond/loop resumable CFG, and cold-spill expansion" do
+    test "Safepoint.lower_resumable! repairs diamond and loop CFGs and executes across resumes" do
+      Context.with_context([allow_unregistered: false], fn ctx ->
+        Context.register_translations(ctx)
+
+        ir = """
+        module {
+          llvm.mlir.global internal @coro_frame_buf() : !llvm.array<8 x i64> {
+            %z = llvm.mlir.zero : !llvm.array<8 x i64>
+            llvm.return %z : !llvm.array<8 x i64>
+          }
+
+          func.func @frame_addr() -> i64 attributes {llvm.emit_c_interface} {
+            %p = llvm.mlir.addressof @coro_frame_buf : !llvm.ptr
+            %addr = llvm.ptrtoint %p : !llvm.ptr to i64
+            return %addr : i64
+          }
+
+          func.func private @yield_pt() -> ()
+
+          func.func @diamond_coro(%state: i32, %frame: !llvm.ptr, %out: !llvm.ptr, %flag: i32, %input: i64) -> i32 attributes {llvm.emit_c_interface} {
+            %c10 = arith.constant 10 : i64
+            %v = arith.addi %input, %c10 : i64
+            %z32 = arith.constant 0 : i32
+            %cond = arith.cmpi ne, %flag, %z32 : i32
+            cf.cond_br %cond, ^left, ^right
+          ^left:
+            func.call @yield_pt() : () -> ()
+            %c2 = arith.constant 2 : i64
+            %lv = arith.muli %v, %c2 : i64
+            cf.br ^join(%lv : i64)
+          ^right:
+            %c3 = arith.constant 3 : i64
+            %rv = arith.muli %v, %c3 : i64
+            cf.br ^join(%rv : i64)
+          ^join(%branch_val: i64):
+            %final = arith.addi %branch_val, %v : i64
+            llvm.store %final, %out : i64, !llvm.ptr
+            %done = arith.constant 0 : i32
+            return %done : i32
+          }
+
+          func.func @loop_coro(%state: i32, %frame: !llvm.ptr, %out: !llvm.ptr, %n: i64) -> i32 attributes {llvm.emit_c_interface} {
+            %c0 = arith.constant 0 : i64
+            %c1 = arith.constant 1 : i64
+            %scale = arith.addi %n, %c1 : i64
+            cf.br ^hdr(%c0, %c0 : i64, i64)
+          ^hdr(%i: i64, %acc: i64):
+            %more = arith.cmpi slt, %i, %n : i64
+            cf.cond_br %more, ^body, ^done
+          ^body:
+            func.call @yield_pt() : () -> ()
+            %ni = arith.addi %i, %c1 : i64
+            %term = arith.addi %ni, %scale : i64
+            %nacc = arith.addi %acc, %term : i64
+            cf.br ^hdr(%ni, %nacc : i64, i64)
+          ^done:
+            llvm.store %acc, %out : i64, !llvm.ptr
+            %done_code = arith.constant 0 : i32
+            return %done_code : i32
+          }
+        }
+        """
+
+        Module.with_module(ctx, ir, fn mod ->
+          [diamond_fn] =
+            Walker.find_ops(mod, fn op ->
+              Operation.name(op) == "func.func" and MLIR.Attribute.value(op["sym_name"]) == "diamond_coro"
+            end)
+
+          [loop_fn] =
+            Walker.find_ops(mod, fn op ->
+              Operation.name(op) == "func.func" and MLIR.Attribute.value(op["sym_name"]) == "loop_coro"
+            end)
+
+          assert {^diamond_fn, d_bytes} =
+                   Safepoint.lower_resumable!(diamond_fn,
+                     safepoints: ["@yield_pt"],
+                     state_arg: 0,
+                     frame_arg: 1,
+                     slot_stride: 8,
+                     return_frame_bytes: true
+                   )
+
+          assert d_bytes >= 8
+
+          assert {^loop_fn, l_bytes} =
+                   Safepoint.lower_resumable!(loop_fn,
+                     safepoints: ["@yield_pt"],
+                     state_arg: 0,
+                     frame_arg: 1,
+                     slot_stride: 8,
+                     return_frame_bytes: true
+                   )
+
+          assert l_bytes >= 16
+          assert MLIR.verify!(mod)
+          refute MLIR.to_string(mod) =~ "beaver.recovery_slot"
+
+          ExecutionEngine.with_jit(lower_llvm(mod), fn jit ->
+            frame_ptr = Native.USize.make(invoke_i64(jit, "frame_addr", []))
+            out = Native.I64.make(0)
+            status = Native.I32.make(-1)
+
+            # Diamond right branch (flag = 0): no suspend, final = (5 + 10) * 3 + (5 + 10) = 60
+            ExecutionEngine.invoke!(
+              jit,
+              "diamond_coro",
+              [Native.I32.make(0), frame_ptr, pointer(out), Native.I32.make(0), Native.I64.make(5)],
+              status
+            )
+
+            assert Native.to_term(status) == 0
+            assert Native.to_term(out) == 60
+
+            # Diamond left branch (flag = 1): suspends at state 1, resumes with bogus input 999 -> final = (5 + 10) * 2 + 15 = 45
+            ExecutionEngine.invoke!(
+              jit,
+              "diamond_coro",
+              [Native.I32.make(0), frame_ptr, pointer(out), Native.I32.make(1), Native.I64.make(5)],
+              status
+            )
+
+            assert Native.to_term(status) == 1
+
+            ExecutionEngine.invoke!(
+              jit,
+              "diamond_coro",
+              [Native.I32.make(1), frame_ptr, pointer(out), Native.I32.make(0), Native.I64.make(999)],
+              status
+            )
+
+            assert Native.to_term(status) == 0
+            assert Native.to_term(out) == 45
+
+            # Loop with n = 3: scale = 4; iterations add (1+4)+(2+4)+(3+4) = 5+6+7 = 18 across 3 suspends
+            for {st, expected_st} <- [{0, 1}, {1, 1}, {1, 1}, {1, 0}] do
+              ExecutionEngine.invoke!(
+                jit,
+                "loop_coro",
+                [Native.I32.make(st), frame_ptr, pointer(out), Native.I64.make(3)],
+                status
+              )
+
+              assert Native.to_term(status) == expected_st
+            end
+
+            assert Native.to_term(out) == 18
+          end)
+        end)
+      end)
+    end
+
+    test "Safepoint.expand_resumable! handles conditional cold-spill, struct reconstruction, i1 extui inversion, and promotion" do
+      Context.with_context([allow_unregistered: true], fn ctx ->
+        Context.register_translations(ctx)
+
+        ir = """
+        module {
+          llvm.mlir.global internal @poll_frame_buf() : !llvm.array<8 x i64> {
+            %z = llvm.mlir.zero : !llvm.array<8 x i64>
+            llvm.return %z : !llvm.array<8 x i64>
+          }
+
+          func.func @frame_addr() -> i64 attributes {llvm.emit_c_interface} {
+            %p = llvm.mlir.addressof @poll_frame_buf : !llvm.ptr
+            %addr = llvm.ptrtoint %p : !llvm.ptr to i64
+            return %addr : i64
+          }
+
+          func.func @cold_spill_demo(%state: i32, %frame: !llvm.ptr, %out: !llvm.ptr, %do_yield: i32, %x: i64) -> i32 attributes {llvm.emit_c_interface} {
+            %c1 = arith.constant 1 : i64
+            %c2 = arith.constant 2 : i64
+            %c10 = arith.constant 10 : i64
+            %z32 = arith.constant 0 : i32
+            %is_pos = arith.cmpi sgt, %x, %c1 : i64
+            %flag_word = arith.extui %is_pos : i1 to i64
+            %u0 = llvm.mlir.undef : !llvm.struct<(i64, i64, i64)>
+            %p0 = llvm.insertvalue %x, %u0[0] : !llvm.struct<(i64, i64, i64)>
+            %p1 = llvm.insertvalue %c10, %p0[1] : !llvm.struct<(i64, i64, i64)>
+            %pair = llvm.insertvalue %c2, %p1[2] : !llvm.struct<(i64, i64, i64)>
+            %f0 = llvm.extractvalue %pair[0] : !llvm.struct<(i64, i64, i64)>
+            %f1 = llvm.extractvalue %pair[1] : !llvm.struct<(i64, i64, i64)>
+            %f2 = llvm.extractvalue %pair[2] : !llvm.struct<(i64, i64, i64)>
+            "demo.poll"(%flag_word, %f0, %f1, %f2) : (i64, i64, i64, i64) -> ()
+            %a = llvm.extractvalue %pair[0] : !llvm.struct<(i64, i64, i64)>
+            %b = llvm.extractvalue %pair[1] : !llvm.struct<(i64, i64, i64)>
+            %c = llvm.extractvalue %pair[2] : !llvm.struct<(i64, i64, i64)>
+            %sum = arith.addi %a, %b : i64
+            %bonus = arith.select %is_pos, %c, %c1 : i64
+            %total = arith.addi %sum, %bonus : i64
+            llvm.store %total, %out : i64, !llvm.ptr
+            %ok = arith.constant 0 : i32
+            return %ok : i32
+          }
+        }
+        """
+
+        Module.with_module(ctx, ir, fn mod ->
+          [func_op] =
+            Walker.find_ops(mod, fn op ->
+              Operation.name(op) == "func.func" and MLIR.Attribute.value(op["sym_name"]) == "cold_spill_demo"
+            end)
+
+          [poll_op] = Walker.find_ops(func_op, "demo.poll")
+
+          result =
+            Safepoint.expand_resumable!(func_op, [{42, poll_op}],
+              state_arg: 0,
+              promote_threshold: 64,
+              on_restore: fn %{op: op, entry_args: [_, frame_arg | _], rewriter: rw} ->
+                hot_vals = Operation.operands_list(op)
+
+                cold_vals =
+                  for idx <- 0..3 do
+                    ptr =
+                      RewriterBase.emit(
+                        rw,
+                        op,
+                        "llvm.getelementptr",
+                        [frame_arg, rawConstantIndices: {:dense_i32, [idx]}, elem_type: {:type, :i64}],
+                        [:ptr]
+                      )
+
+                    RewriterBase.emit(rw, op, "llvm.load", [ptr], [:i64])
+                  end
+
+                {hot_vals, cold_vals}
+              end,
+              on_hot: fn %{
+                           op: op,
+                           block: block,
+                           resume: resume,
+                           entry_args: [_, frame_arg, _, yield_flag_arg | _],
+                           rewriter: rw
+                         } ->
+                region = Block.parent_region(block)
+                spill_blk = Region.append_block(region, [])
+                hot_vals = Operation.operands_list(op)
+
+                RewriterBase.set_insertion_point_to_end(rw, spill_blk)
+
+                for {val, idx} <- Enum.with_index(hot_vals) do
+                  ptr =
+                    RewriterBase.emit(
+                      rw,
+                      op,
+                      "llvm.getelementptr",
+                      [frame_arg, rawConstantIndices: {:dense_i32, [idx]}, elem_type: {:type, :i64}],
+                      [:ptr]
+                    )
+
+                  RewriterBase.emit_op(rw, op, "llvm.store", [val, ptr])
+                end
+
+                st42 = RewriterBase.emit(rw, op, "arith.constant", [value: {:i32, 42}], [:i32])
+                RewriterBase.emit_op(rw, op, "func.return", [st42])
+
+                RewriterBase.set_insertion_point_before(rw, op)
+                z = RewriterBase.emit(rw, op, "arith.constant", [value: {:i32, 0}], [:i32])
+                should_yield = RewriterBase.emit(rw, op, "arith.cmpi", [yield_flag_arg, z, predicate: {:i64, 1}], [:i1])
+
+                RewriterBase.emit_op(rw, op, "cf.cond_br", [
+                  should_yield,
+                  {spill_blk, []},
+                  {resume, []},
+                  operandSegmentSizes: {:dense_i32, [1, 0, 0]}
+                ])
+
+                :erase
+              end
+            )
+
+          assert result.repaired_count >= 2
+          refute result.unpromoted?
+          assert MLIR.verify!(mod)
+          refute MLIR.to_string(mod) =~ "beaver.recovery_slot"
+
+          ExecutionEngine.with_jit(lower_llvm(mod), fn jit ->
+            frame_ptr = Native.USize.make(invoke_i64(jit, "frame_addr", []))
+            out = Native.I64.make(0)
+            status = Native.I32.make(-1)
+
+            # Hot path (do_yield = 0, x = 7 -> is_pos = true -> 7 + 10 + 2 = 19)
+            ExecutionEngine.invoke!(
+              jit,
+              "cold_spill_demo",
+              [Native.I32.make(0), frame_ptr, pointer(out), Native.I32.make(0), Native.I64.make(7)],
+              status
+            )
+
+            assert Native.to_term(status) == 0
+            assert Native.to_term(out) == 19
+
+            # Cold yield + resume path (x = 7 -> yields 42, then resume at state 42 with x = -99 -> must still get 19!)
+            ExecutionEngine.invoke!(
+              jit,
+              "cold_spill_demo",
+              [Native.I32.make(0), frame_ptr, pointer(out), Native.I32.make(1), Native.I64.make(7)],
+              status
+            )
+
+            assert Native.to_term(status) == 42
+
+            ExecutionEngine.invoke!(
+              jit,
+              "cold_spill_demo",
+              [Native.I32.make(42), frame_ptr, pointer(out), Native.I32.make(0), Native.I64.make(-99)],
+              status
+            )
+
+            assert Native.to_term(status) == 0
+            assert Native.to_term(out) == 19
+
+            # Cold yield + resume path with x = 0 (is_pos = false -> 0 + 10 + 1 = 11)
+            ExecutionEngine.invoke!(
+              jit,
+              "cold_spill_demo",
+              [Native.I32.make(0), frame_ptr, pointer(out), Native.I32.make(1), Native.I64.make(0)],
+              status
+            )
+
+            assert Native.to_term(status) == 42
+
+            ExecutionEngine.invoke!(
+              jit,
+              "cold_spill_demo",
+              [Native.I32.make(42), frame_ptr, pointer(out), Native.I32.make(0), Native.I64.make(999)],
+              status
+            )
+
+            assert Native.to_term(status) == 0
+            assert Native.to_term(out) == 11
+          end)
+        end)
+      end)
+    end
+
+    test "Safepoint.repair_dominance! rejects illegal side-effecting rematerialization and respects promote_threshold",
+         %{ctx: ctx} do
+      Context.allow_unregistered_dialects(ctx)
+
+      ir_illegal_call = """
+      module {
+        func.func private @side_effect(i64) -> i64
+        func.func @bad_call(%state: i32, %x: i64) -> i64 {
+          %v = func.call @side_effect(%x) : (i64) -> i64
+          "demo.poll"() : () -> ()
+          return %v : i64
+        }
+      }
+      """
+
+      Module.with_module(ctx, ir_illegal_call, fn mod ->
+        [func_op] =
+          Walker.find_ops(mod, fn op ->
+            Operation.name(op) == "func.func" and MLIR.Attribute.value(op["sym_name"]) == "bad_call"
+          end)
+
+        [poll] = Walker.find_ops(func_op, "demo.poll")
+
+        assert_raise RuntimeError, ~r/illegal side-effecting op in cold recovery restore/, fn ->
+          Safepoint.expand_resumable!(func_op, [{1, poll}], state_arg: 0)
+        end
+      end)
+
+      ir_illegal_alloca_load = """
+      module {
+        func.func @bad_alloca_load(%state: i32, %x: i64) -> i64 {
+          %c1 = arith.constant 1 : i64
+          %slot = llvm.alloca %c1 x i64 : (i64) -> !llvm.ptr
+          llvm.store %x, %slot : i64, !llvm.ptr
+          %v = llvm.load %slot : !llvm.ptr -> i64
+          "demo.poll"() : () -> ()
+          return %v : i64
+        }
+      }
+      """
+
+      Module.with_module(ctx, ir_illegal_alloca_load, fn mod ->
+        [func_op] = Walker.find_ops(mod, "func.func")
+        [poll] = Walker.find_ops(func_op, "demo.poll")
+
+        assert_raise RuntimeError, ~r/illegal side-effecting op in cold recovery restore/, fn ->
+          Safepoint.expand_resumable!(func_op, [{1, poll}], state_arg: 0)
+        end
+      end)
+
+      ir_deferred = """
+      module {
+        func.func @deferred_promote(%state: i32, %x: i64, %saved: i64) -> i64 {
+          %c1 = arith.constant 1 : i64
+          %v = arith.addi %x, %c1 : i64
+          "demo.poll"(%v) : (i64) -> ()
+          return %v : i64
+        }
+      }
+      """
+
+      Module.with_module(ctx, ir_deferred, fn mod ->
+        [func_op] = Walker.find_ops(mod, "func.func")
+        [poll] = Walker.find_ops(func_op, "demo.poll")
+
+        assert %{repaired_count: 1, unpromoted?: true} =
+                 Safepoint.expand_resumable!(func_op, [{1, poll}],
+                   state_arg: 0,
+                   promote_threshold: 0,
+                   on_restore: fn %{op: op, entry_args: [_, _, saved]} -> {Operation.operands_list(op), [saved]} end
+                 )
+
+        assert MLIR.verify!(mod)
+        assert MLIR.to_string(mod) =~ "llvm.alloca"
+      end)
+    end
+  end
+
   defp operation(name, bind, operands, results \\ [:i64], attrs \\ []),
     do: %{name: name, bind: bind, operands: operands, results: results, attributes: attrs}
 

@@ -198,7 +198,7 @@ defmodule Beaver.MLIR.Transform do
   @doc "Creates an operation-specific Transform handle type."
   def operation_type(op_name, opts \\ []) when is_binary(op_name) do
     Deferred.from_opts(opts, fn context ->
-      CAPI.mlirTransformOperationTypeGet(context, MLIR.StringRef.create(op_name))
+      CAPI.mlirTransformOperationTypeGet(context, op_name)
     end)
   end
 

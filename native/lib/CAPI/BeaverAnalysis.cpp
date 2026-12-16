@@ -19,6 +19,7 @@
 #include "mlir/IR/AttrTypeSubElements.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/Dominance.h"
+#include "mlir/IR/IRMapping.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/Interfaces/DataLayoutInterfaces.h"
 #include "mlir/Interfaces/FunctionInterfaces.h"
@@ -466,6 +467,351 @@ bool computeSafepointColoring(Operation *func, ArrayRef<Operation *> safepoints,
   }
   return true;
 }
+struct RestorePathView {
+  Block *block;
+  ArrayRef<Value> hot;
+  ArrayRef<Value> cold;
+};
+bool repairSSADominanceCore(Operation *func, ArrayRef<RestorePathView> restores,
+                            size_t promoteThreshold, StringRef slotAttr,
+                            size_t *outRepairedCount, std::string &errOut) {
+  if (outRepairedCount) *outRepairedCount = 0;
+  if (!func || func->getNumRegions() == 0 || func->getRegion(0).empty()) {
+    errOut = "target operation has no body blocks";
+    return false;
+  }
+  Region &region = func->getRegion(0);
+  Block *entryBlock = &region.front();
+  DominanceInfo dom(func);
+  SmallVector<Block *, 32> stack{entryBlock};
+  DenseSet<Block *> seen;
+  SmallVector<Block *, 32> order;
+  while (!stack.empty()) {
+    Block *b = stack.pop_back_val();
+    if (!seen.insert(b).second) continue;
+    order.push_back(b);
+    if (Operation *term = b->getTerminator()) {
+      auto succs = term->getSuccessors();
+      for (unsigned i = succs.size(); i > 0; --i) stack.push_back(succs[i - 1]);
+    }
+  }
+  struct NonDomUse {
+    Value value;
+    Operation *op;
+    unsigned operandIdx;
+  };
+  SmallVector<NonDomUse> uses;
+  llvm::SetVector<Value> values;
+  for (Block *b : order) {
+    for (Operation &topOp : *b) {
+      topOp.walk([&](Operation *op) {
+        for (OpOperand &operand : op->getOpOperands()) {
+          Value v = operand.get();
+          if (!dom.dominates(v, op)) {
+            uses.push_back({v, op, operand.getOperandNumber()});
+            values.insert(v);
+          }
+        }
+      });
+    }
+  }
+  if (uses.empty()) return true;
+
+  MLIRContext *ctx = func->getContext();
+  if (!ctx->getOrLoadDialect<LLVM::LLVMDialect>()) {
+    errOut = "LLVM dialect is not registered in context";
+    return false;
+  }
+  bool isLLVMFunc = isa<LLVM::LLVMFuncOp>(func);
+  if (!isLLVMFunc && !ctx->getOrLoadDialect<arith::ArithDialect>()) {
+    errOut = "arith dialect is not registered in context";
+    return false;
+  }
+  Type ptrType = LLVM::LLVMPointerType::get(ctx);
+  Type i64Type = IntegerType::get(ctx, 64);
+
+  // Snapshot cold live-outs in one Liveness pass before mutating the IR.
+  Liveness liveness(func);
+  DenseMap<Value, size_t> valueIdx;
+  valueIdx.reserve(values.size() * 2);
+  for (size_t i = 0; i < values.size(); ++i) valueIdx.try_emplace(values[i], i);
+
+  SmallVector<SmallVector<size_t>> liveAtRestore(restores.size());
+  for (size_t ri = 0; ri < restores.size(); ++ri) {
+    if (restores[ri].hot.size() != restores[ri].cold.size()) {
+      errOut = "restore path hot/cold value counts differ";
+      return false;
+    }
+    Block *rBlock = restores[ri].block;
+    if (!rBlock) continue;
+    const LivenessBlockInfo *info = liveness.getLiveness(rBlock);
+    if (!info) continue;
+    for (Value v : info->out()) {
+      auto it = valueIdx.find(v);
+      if (it != valueIdx.end()) liveAtRestore[ri].push_back(it->second);
+    }
+    llvm::sort(liveAtRestore[ri]);
+    if (!liveAtRestore[ri].empty() && !rBlock->getTerminator()) {
+      errOut = "restore block has no terminator";
+      return false;
+    }
+  }
+
+  for (Value v : values) {
+    Type storageType = v.getType().isIndex() ? i64Type : v.getType();
+    if (!LLVM::isCompatibleType(storageType)) {
+      std::string tyStr;
+      llvm::raw_string_ostream(tyStr) << v.getType();
+      errOut = "unsupported non-LLVM value type in dominance repair: " + tyStr;
+      return false;
+    }
+    if (Operation *defOp = v.getDefiningOp()) {
+      if (defOp->hasTrait<OpTrait::IsTerminator>()) {
+        errOut = "cannot repair non-dominating use of terminator result";
+        return false;
+      }
+    }
+  }
+
+  Location funcLoc = func->getLoc();
+  bool tagAllocas = promoteThreshold > 0 && values.size() <= promoteThreshold && !slotAttr.empty();
+  OpBuilder entryBuilder = OpBuilder::atBlockBegin(entryBlock);
+  Value one = isLLVMFunc
+      ? Value(LLVM::ConstantOp::create(entryBuilder, funcLoc, i64Type, entryBuilder.getI64IntegerAttr(1)))
+      : Value(arith::ConstantOp::create(entryBuilder, funcLoc, i64Type, entryBuilder.getI64IntegerAttr(1)));
+  SmallVector<Value> slots;
+  slots.reserve(values.size());
+  for (Value v : values) {
+    Type storageType = v.getType().isIndex() ? i64Type : v.getType();
+    auto allocaOp = LLVM::AllocaOp::create(entryBuilder, funcLoc, ptrType, storageType, one);
+    if (tagAllocas) allocaOp->setAttr(slotAttr, entryBuilder.getUnitAttr());
+    Value slot = allocaOp.getRes();
+    slots.push_back(slot);
+
+    OpBuilder storeBuilder(ctx);
+    if (Operation *defOp = v.getDefiningOp()) {
+      storeBuilder.setInsertionPointAfter(defOp);
+    } else {
+      storeBuilder.setInsertionPointToStart(cast<BlockArgument>(v).getOwner());
+    }
+    Value toStore = v.getType().isIndex()
+        ? Value(arith::IndexCastOp::create(storeBuilder, v.getLoc(), i64Type, v))
+        : v;
+    LLVM::StoreOp::create(storeBuilder, v.getLoc(), toStore, slot);
+  }
+
+  auto isReusable = [&](Value v) -> bool {
+    if (v.getParentBlock() == entryBlock) return true;
+    Operation *defOp = v.getDefiningOp();
+    if (!defOp || defOp->getNumOperands() != 0) return false;
+    StringRef name = defOp->getName().getStringRef();
+    return name == "arith.constant" || name == "llvm.mlir.constant" ||
+           name == "llvm.mlir.undef" || name == "llvm.mlir.zero";
+  };
+  auto isAllocaBacked = [&](Value ptr) -> bool {
+    DenseSet<Value> visited;
+    while (ptr && visited.insert(ptr).second) {
+      Operation *defOp = ptr.getDefiningOp();
+      if (!defOp) return false;
+      if (isa<LLVM::AllocaOp>(defOp)) return true;
+      if (isa<LLVM::GEPOp>(defOp) && defOp->getNumOperands() > 0) {
+        ptr = defOp->getOperand(0);
+        continue;
+      }
+      return false;
+    }
+    return false;
+  };
+
+  struct ColdResolver {
+    Block *entryBlock;
+    Block *rBlock;
+    OpBuilder &rb;
+    IRMapping &mapping;
+    DenseSet<Operation *> visiting;
+    std::string &errOut;
+    llvm::function_ref<bool(Value)> isAllocaBacked;
+
+    LogicalResult checkLegalOp(Operation *opToCheck) {
+      StringRef name = opToCheck->getName().getStringRef();
+      bool illegalLoad = (name == "llvm.load" && opToCheck->getNumOperands() > 0 &&
+                          isAllocaBacked(opToCheck->getOperand(0)));
+      if (name == "llvm.call" || name == "func.call" || illegalLoad) {
+        std::string s;
+        llvm::raw_string_ostream(s) << *opToCheck;
+        errOut = "illegal side-effecting op in cold recovery restore: " + s;
+        return failure();
+      }
+      return success();
+    }
+
+    FailureOr<Value> resolve(Value v) {
+      if (v.getParentBlock() == entryBlock || v.getParentBlock() == rBlock) return v;
+      if (Value mapped = mapping.lookupOrNull(v)) return mapped;
+      Operation *defOp = v.getDefiningOp();
+      if (!defOp) {
+        std::string s;
+        llvm::raw_string_ostream(s) << v;
+        errOut = "unrestorable block argument: " + s;
+        return failure();
+      }
+      if (failed(checkLegalOp(defOp))) return failure();
+      if (!visiting.insert(defOp).second) {
+        errOut = "cycle while rematerializing value in cold recovery restore";
+        return failure();
+      }
+      auto leave = llvm::scope_exit([&] { visiting.erase(defOp); });
+      if (defOp->getNumRegions() == 0) {
+        for (Value operand : defOp->getOperands()) {
+          if (failed(resolve(operand))) return failure();
+        }
+      } else {
+        bool ok = true;
+        defOp->walk([&](Operation *nested) {
+          if (!ok) return;
+          if (nested != defOp && failed(checkLegalOp(nested))) {
+            ok = false;
+            return;
+          }
+          for (Value operand : nested->getOperands()) {
+            Block *pb = operand.getParentBlock();
+            if (!pb || !defOp->isAncestor(pb->getParentOp())) {
+              if (failed(resolve(operand))) {
+                ok = false;
+                return;
+              }
+            }
+          }
+        });
+        if (!ok) return failure();
+      }
+      rb.clone(*defOp, mapping);
+      Value cloned = mapping.lookupOrNull(v);
+      if (!cloned) {
+        errOut = "failed to clone op during cold recovery restore";
+        return failure();
+      }
+      return cloned;
+    }
+  };
+
+  for (size_t ri = 0; ri < restores.size(); ++ri) {
+    if (liveAtRestore[ri].empty()) continue;
+    Block *rBlock = restores[ri].block;
+    Operation *term = rBlock->getTerminator();
+    OpBuilder rb(term);
+    Location rLoc = term->getLoc();
+    IRMapping mapping;
+
+    SmallVector<Value> structParentOrder;
+    DenseMap<Value, SmallVector<Value>> structFields;
+
+    auto tryInvertBoolExt = [&](Value hotVal, Value coldVal) {
+      Value inner;
+      if (auto ext = hotVal.getDefiningOp<arith::ExtUIOp>()) {
+        inner = ext.getIn();
+      } else if (auto zext = hotVal.getDefiningOp<LLVM::ZExtOp>()) {
+        inner = zext.getArg();
+      }
+      if (!inner || !inner.getType().isInteger(1)) return;
+      if (isReusable(inner) || mapping.contains(inner)) return;
+      auto intTy = dyn_cast<IntegerType>(coldVal.getType());
+      if (!intTy) return;
+      Value zero = isLLVMFunc
+          ? Value(LLVM::ConstantOp::create(rb, rLoc, intTy, rb.getIntegerAttr(intTy, 0)))
+          : Value(arith::ConstantOp::create(rb, rLoc, intTy, rb.getIntegerAttr(intTy, 0)));
+      Value cmp = isLLVMFunc
+          ? Value(LLVM::ICmpOp::create(rb, rLoc, LLVM::ICmpPredicate::ne, coldVal, zero))
+          : Value(arith::CmpIOp::create(rb, rLoc, arith::CmpIPredicate::ne, coldVal, zero));
+      mapping.map(inner, cmp);
+    };
+
+    const auto &path = restores[ri];
+    for (size_t k = 0; k < path.hot.size(); ++k) {
+      Value hotVal = path.hot[k];
+      Value coldVal = path.cold[k];
+      if (!hotVal || !coldVal) continue;
+      if (!isReusable(hotVal) && !mapping.contains(hotVal)) {
+        mapping.map(hotVal, coldVal);
+      }
+      tryInvertBoolExt(hotVal, coldVal);
+      if (auto extract = hotVal.getDefiningOp<LLVM::ExtractValueOp>()) {
+        ArrayRef<int64_t> pos = extract.getPosition();
+        if (pos.size() == 1) {
+          Value parent = extract.getContainer();
+          if (auto structTy = dyn_cast<LLVM::LLVMStructType>(parent.getType())) {
+            size_t numFields = structTy.getBody().size();
+            int64_t idx = pos[0];
+            if (numFields > 0 && idx >= 0 && static_cast<size_t>(idx) < numFields &&
+                coldVal.getType() == structTy.getBody()[idx] &&
+                !isReusable(parent) && !mapping.contains(parent)) {
+              auto [it, inserted] = structFields.try_emplace(parent, numFields, Value());
+              if (inserted) structParentOrder.push_back(parent);
+              if (!it->second[idx]) it->second[idx] = coldVal;
+            }
+          }
+        }
+      }
+    }
+    for (Value parent : structParentOrder) {
+      if (mapping.contains(parent)) continue;
+      auto &fields = structFields[parent];
+      if (llvm::all_of(fields, [](Value f) { return static_cast<bool>(f); })) {
+        Value agg = LLVM::UndefOp::create(rb, rLoc, parent.getType());
+        for (size_t f = 0; f < fields.size(); ++f) {
+          agg = LLVM::InsertValueOp::create(rb, rLoc, agg, fields[f], ArrayRef<int64_t>{static_cast<int64_t>(f)});
+        }
+        mapping.map(parent, agg);
+      }
+    }
+
+    ColdResolver resolver{entryBlock, rBlock, rb, mapping, {}, errOut, isAllocaBacked};
+    for (size_t vi : liveAtRestore[ri]) {
+      Value v = values[vi];
+      if (v.getParentBlock() == rBlock) continue;
+      auto resolved = resolver.resolve(v);
+      if (failed(resolved)) return false;
+      Value coldVal = *resolved;
+      Value toStore = v.getType().isIndex()
+          ? Value(arith::IndexCastOp::create(rb, rLoc, i64Type, coldVal))
+          : coldVal;
+      LLVM::StoreOp::create(rb, rLoc, toStore, slots[vi]);
+    }
+  }
+
+  DenseMap<std::pair<Block *, Value>, Value> loadedCache;
+  for (const NonDomUse &u : uses) {
+    size_t vi = valueIdx[u.value];
+    Value slot = slots[vi];
+    Type origType = u.value.getType();
+    Type storageType = origType.isIndex() ? i64Type : origType;
+    Block *useBlock = u.op->getBlock();
+    Value loadedVal;
+    if (useBlock == entryBlock) {
+      OpBuilder loadBuilder(u.op);
+      loadedVal = LLVM::LoadOp::create(loadBuilder, u.op->getLoc(), storageType, slot).getRes();
+      if (origType.isIndex()) {
+        loadedVal = arith::IndexCastOp::create(loadBuilder, u.op->getLoc(), origType, loadedVal);
+      }
+    } else {
+      auto key = std::make_pair(useBlock, u.value);
+      auto it = loadedCache.find(key);
+      if (it != loadedCache.end()) {
+        loadedVal = it->second;
+      } else {
+        OpBuilder loadBuilder = OpBuilder::atBlockBegin(useBlock);
+        loadedVal = LLVM::LoadOp::create(loadBuilder, u.op->getLoc(), storageType, slot).getRes();
+        if (origType.isIndex()) {
+          loadedVal = arith::IndexCastOp::create(loadBuilder, u.op->getLoc(), origType, loadedVal);
+        }
+        loadedCache.try_emplace(key, loadedVal);
+      }
+    }
+    u.op->setOperand(u.operandIdx, loadedVal);
+  }
+  if (outRepairedCount) *outRepairedCount = values.size();
+  return true;
+}
 } // namespace
 extern "C" MLIR_CAPI_EXPORTED bool beaverAnalyzeSafepoints(
     void *session, MlirOperation funcOp, const MlirOperation *safepointOps,
@@ -607,6 +953,7 @@ extern "C" MLIR_CAPI_EXPORTED bool beaverLowerResumableCFG(
     cf::BranchOp::create(save, loc, resume);
   }
   DominanceInfo splitDom(func);
+  SmallVector<SmallVector<Value>> hotAt = coloring.liveAt;
   for (size_t rev = numSafepoints; rev > 0; --rev) {
     size_t i = rev - 1;
     Block *resumeBlock = resumeBlocks[i];
@@ -618,6 +965,12 @@ extern "C" MLIR_CAPI_EXPORTED bool beaverLowerResumableCFG(
         if (user == reloaded.getDefiningOp()) return false;
         return splitDom.dominates(resumeBlock, user->getBlock());
       });
+      for (size_t j = 0; j < numSafepoints; ++j) {
+        if (j == i || !splitDom.dominates(resumeBlock, sps[j]->getBlock())) continue;
+        for (Value &hotVal : hotAt[j]) {
+          if (hotVal == origVal) hotVal = reloaded;
+        }
+      }
     }
   }
   // Replace each temporary branch and safepoint with a suspend return.
@@ -679,6 +1032,28 @@ extern "C" MLIR_CAPI_EXPORTED bool beaverLowerResumableCFG(
   }
   cf::SwitchOp::create(entryBuilder, funcLoc, stateValue, originalEntry, ValueRange{},
                        caseValues, resumeBlocks, caseOperands);
+  // Repair any non-dominating SSA uses across diamond/loop CFGs via the shared dominance repair engine.
+  SmallVector<SmallVector<Value>> restoreHot(numSafepoints);
+  SmallVector<SmallVector<Value>> restoreCold(numSafepoints);
+  SmallVector<RestorePathView> restorePaths;
+  restorePaths.reserve(numSafepoints);
+  for (size_t i = 0; i < numSafepoints; ++i) {
+    for (size_t k = 0; k < coloring.liveAt[i].size(); ++k) {
+      Value reloaded = reloadedAt[i][k];
+      restoreHot[i].push_back(hotAt[i][k]);
+      restoreCold[i].push_back(reloaded);
+      if (hotAt[i][k] != coloring.liveAt[i][k]) {
+        restoreHot[i].push_back(coloring.liveAt[i][k]);
+        restoreCold[i].push_back(reloaded);
+      }
+    }
+    restorePaths.push_back({resumeBlocks[i], restoreHot[i], restoreCold[i]});
+  }
+  size_t repairedCount = 0;
+  std::string repairErr;
+  if (!repairSSADominanceCore(func, restorePaths, 64, "beaver.recovery_slot", &repairedCount, repairErr)) {
+    return false;
+  }
   return true;
 }
 extern "C" MLIR_CAPI_EXPORTED bool beaverFindNonDominatingUses(
@@ -733,4 +1108,34 @@ extern "C" MLIR_CAPI_EXPORTED bool beaverBatchLiveOut(
     }
   }
   return true;
+}
+extern "C" MLIR_CAPI_EXPORTED bool beaverRepairSSADominance(
+    MlirOperation funcOp, const BeaverRestorePath *restores, size_t numRestores,
+    size_t promoteThreshold, MlirStringRef slotAttr, size_t *outRepairedCount,
+    MlirStringCallback errCallback, void *errData) {
+  Operation *func = unwrap(funcOp);
+  SmallVector<SmallVector<Value>> hotStorage(numRestores);
+  SmallVector<SmallVector<Value>> coldStorage(numRestores);
+  SmallVector<RestorePathView> views;
+  views.reserve(numRestores);
+  for (size_t i = 0; i < numRestores; ++i) {
+    const BeaverRestorePath &p = restores[i];
+    if (p.count > 0 && (!p.hot || !p.cold)) {
+      if (errCallback) errCallback(wrap(StringRef("null hot/cold value buffer in restore path")), errData);
+      return false;
+    }
+    hotStorage[i].reserve(p.count);
+    coldStorage[i].reserve(p.count);
+    for (size_t k = 0; k < p.count; ++k) {
+      hotStorage[i].push_back(p.hot[k].ptr ? unwrap(p.hot[k]) : Value());
+      coldStorage[i].push_back(p.cold[k].ptr ? unwrap(p.cold[k]) : Value());
+    }
+    views.push_back({p.block.ptr ? unwrap(p.block) : nullptr, hotStorage[i], coldStorage[i]});
+  }
+  std::string errMsg;
+  bool ok = repairSSADominanceCore(func, views, promoteThreshold, unwrap(slotAttr), outRepairedCount, errMsg);
+  if (!ok && errCallback && !errMsg.empty()) {
+    errCallback(wrap(StringRef(errMsg)), errData);
+  }
+  return ok;
 }

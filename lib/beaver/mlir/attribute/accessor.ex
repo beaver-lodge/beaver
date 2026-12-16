@@ -119,7 +119,7 @@ defmodule Beaver.MLIR.Attribute.Accessor do
               mlirDictionaryAttrGetElement(attr, pos)
 
             attr, name when is_bitstring(name) or is_atom(name) ->
-              mlirDictionaryAttrGetElementByName(attr, MLIR.StringRef.create(name))
+              mlirDictionaryAttrGetElementByName(attr, MLIR.StringRef.arg(name))
           end,
           &Attribute.dictionary/2
         )

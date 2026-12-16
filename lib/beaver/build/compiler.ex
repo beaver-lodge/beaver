@@ -80,12 +80,16 @@ defmodule Beaver.Build.Compiler do
       config.builder.bundle!(module, to_string(symbol), options)
     end
 
+    verify? = Map.get(config, :verifier, true)
+
     module =
       if opts[config.skip_lower_option],
         do: module,
-        else: config.patterns.lower!(module, Keyword.take(opts, config.lower_options))
+        else:
+          config.patterns.lower!(module, Keyword.put_new(Keyword.take(opts, config.lower_options), :verify, verify?))
 
-    config |> run_passes!(module) |> MLIR.verify!()
+    module = run_passes!(config, module)
+    if verify?, do: MLIR.verify!(module), else: module
   end
 
   def jit!(config, module, opts \\ []) do
@@ -140,29 +144,14 @@ defmodule Beaver.Build.Compiler do
           {compiled, compiled |> Enum.map(& &1.path) |> Enum.uniq()}
 
         :lto ->
-          {units, exports} = build_lto_units(config, ssa, functions, symbol, key)
-          has_rt? = function_exported?(config.templates, :runtime_source, 0)
-          cfg_obj_opts = config |> Map.take(@object_options) |> Keyword.new()
-          merged_opts = Keyword.merge(cfg_obj_opts, options)
-          unit_opt = Keyword.get(opts, :unit_opt_level, Map.get(config, :unit_opt_level, 1))
-
-          bc_opts =
-            unit_options(config, cache, merged_opts)
-            |> Keyword.merge(
-              format: :bitcode,
-              opt_level: unit_opt,
-              ir_opt_level: unit_opt,
-              machine_opt_level: 0,
-              slp_vectorization: false,
-              loop_vectorization: false,
-              import_runtime: not has_rt?
-            )
-
-          bc_units = LLVMIR.compile_units!(units, bc_opts)
+          {units, exports} = build_lto_units(config, ssa, functions, symbol, key, profile: profile)
+          has_rt? = has_runtime_source?(config.templates)
+          {merged_opts, unit_opt} = resolve_lto_opts(config, profile, options)
+          bc_units = LLVMIR.compile_units!(units, lto_bc_options(config, cache, merged_opts, unit_opt, has_rt?))
 
           {all_bc, link_units} =
             if has_rt? do
-              rt_unit = compile_runtime_bc!(config, cache, key, merged_opts)
+              rt_unit = compile_runtime_bc!(config, cache, key, merged_opts, profile)
               {bc_units ++ [rt_unit], bc_units ++ [rt_unit]}
             else
               {bc_units, bc_units}
@@ -207,24 +196,16 @@ defmodule Beaver.Build.Compiler do
   end
 
   defp compile_lto_batch!(config, ssas, opts) do
-    start = now()
     profile = opts[:profile] || config.default_profile
     compiler = opts[:compiler_id] || compiler_identity(config, profile)
     cache = opts[:cache_dir] || Path.expand("tmp/native-cache")
     key = &sha256([compiler, :erlang.term_to_binary(&1)])
     max_conc = Beaver.Parallel.default_concurrency(opts)
-    has_rt? = function_exported?(config.templates, :runtime_source, 0)
-
-    merged_opts =
-      config
-      |> Map.take(@object_options)
-      |> Keyword.new()
-      |> Keyword.merge(Keyword.put_new(opts, :max_concurrency, max_conc))
-
-    unit_opt = Keyword.get(opts, :unit_opt_level, Map.get(config, :unit_opt_level, 1))
-    prep = Enum.map(ssas, &prepare_lto_program(config, &1, key))
+    has_rt? = has_runtime_source?(config.templates)
+    {merged_opts, unit_opt} = resolve_lto_opts(config, profile, Keyword.put_new(opts, :max_concurrency, max_conc))
+    prep = Enum.map(ssas, &prepare_lto_program(config, &1, key, profile))
     compiled_by_key = compile_unique_bc_units!(config, prep, cache, merged_opts, unit_opt, has_rt?)
-    rt_unit = if has_rt?, do: compile_runtime_bc!(config, cache, key, merged_opts)
+    rt_unit = if has_rt?, do: compile_runtime_bc!(config, cache, key, merged_opts, profile)
     {prog_conc, per_threads} = batch_concurrency(prep, max_conc)
     partitions = resolve_lto_partitions(merged_opts, max_conc)
     target_desc = LLVMIR.target_descriptor(Keyword.take(merged_opts, @object_options))
@@ -243,42 +224,46 @@ defmodule Beaver.Build.Compiler do
       target_desc: target_desc
     }
 
-    reports =
-      Beaver.Parallel.map!(prep, &link_batch_program!(&1, ctx),
-        max_concurrency: prog_conc,
-        weight: &program_block_weight/1,
-        tagged: false
-      )
-
-    _ = elapsed(start)
-    reports
+    Beaver.Parallel.map!(prep, &link_batch_program!(&1, ctx),
+      max_concurrency: prog_conc,
+      weight: &program_block_weight/1,
+      tagged: false
+    )
   end
 
-  defp prepare_lto_program(config, ssa, key) do
+  defp resolve_lto_opts(config, profile, opts) do
+    cfg_obj_opts = config |> Map.take(@object_options) |> Keyword.new()
+    prof_opts = config |> Map.get(:profile_opts, %{}) |> Map.get(profile, [])
+    merged_opts = cfg_obj_opts |> Keyword.merge(prof_opts) |> Keyword.merge(opts)
+    {merged_opts, Keyword.get(merged_opts, :unit_opt_level, Map.get(config, :unit_opt_level, 1))}
+  end
+
+  defp lto_bc_options(config, cache, merged_opts, unit_opt, has_rt?) do
+    unit_options(config, cache, merged_opts)
+    |> Keyword.merge(
+      format: :bitcode,
+      opt_level: unit_opt,
+      ir_opt_level: unit_opt,
+      machine_opt_level: 0,
+      slp_vectorization: false,
+      loop_vectorization: false,
+      import_runtime: not has_rt?
+    )
+  end
+
+  defp prepare_lto_program(config, ssa, key, profile) do
     functions = Map.fetch!(ssa, "functions")
     program_digest = sha256(:erlang.term_to_binary(ssa))
     symbol = Template.check_ident!("#{config.symbol_prefix}#{program_digest}")
-    {units, exports} = build_lto_units(config, ssa, functions, symbol, key)
+    {units, exports} = build_lto_units(config, ssa, functions, symbol, key, profile: profile)
     %{ssa: ssa, functions: functions, digest: program_digest, symbol: symbol, units: units, exports: exports}
   end
 
   defp compile_unique_bc_units!(config, prep, cache, merged_opts, unit_opt, has_rt?) do
-    unique_units = prep |> Enum.flat_map(& &1.units) |> Enum.uniq_by(&unit_key/1)
-
-    bc_opts =
-      unit_options(config, cache, merged_opts)
-      |> Keyword.merge(
-        format: :bitcode,
-        opt_level: unit_opt,
-        ir_opt_level: unit_opt,
-        machine_opt_level: 0,
-        slp_vectorization: false,
-        loop_vectorization: false,
-        import_runtime: not has_rt?
-      )
-
-    unique_units
-    |> LLVMIR.compile_units!(bc_opts)
+    prep
+    |> Enum.flat_map(& &1.units)
+    |> Enum.uniq_by(&unit_key/1)
+    |> LLVMIR.compile_units!(lto_bc_options(config, cache, merged_opts, unit_opt, has_rt?))
     |> Map.new(&{&1.key, &1})
   end
 
@@ -319,9 +304,17 @@ defmodule Beaver.Build.Compiler do
   defp unit_key({_id, k, _src, _w}), do: to_string(k)
   defp unit_key(%{key: k}), do: to_string(k)
 
-  defp compile_runtime_bc!(config, cache, key, merged_opts) do
-    rt_src = config.templates.runtime_source()
-    rt_key = key.({:runtime_bc, sha256(rt_src)})
+  defp has_runtime_source?(templates),
+    do: function_exported?(templates, :runtime_source, 1) or function_exported?(templates, :runtime_source, 0)
+
+  defp compile_runtime_bc!(config, cache, key, merged_opts, profile) do
+    rt_key = key.({:runtime_bc_v2, profile})
+
+    rt_src = fn ->
+      if function_exported?(config.templates, :runtime_source, 1),
+        do: config.templates.runtime_source(profile),
+        else: config.templates.runtime_source()
+    end
 
     rt_opts =
       unit_options(config, cache, merged_opts)
@@ -387,11 +380,16 @@ defmodule Beaver.Build.Compiler do
     {fn_units ++ [dispatch], exports}
   end
 
-  defp build_lto_units(config, ssa, functions, symbol, key) do
-    if function_exported?(config.builder, :build_lto_units, 3) do
-      config.builder.build_lto_units(ssa, symbol, key)
-    else
-      build_per_unit(config, functions, symbol, key)
+  defp build_lto_units(config, ssa, functions, symbol, key, opts) do
+    cond do
+      function_exported?(config.builder, :build_lto_units, 4) ->
+        config.builder.build_lto_units(ssa, symbol, key, opts)
+
+      function_exported?(config.builder, :build_lto_units, 3) ->
+        config.builder.build_lto_units(ssa, symbol, key)
+
+      true ->
+        build_per_unit(config, functions, symbol, key)
     end
   end
 
@@ -401,29 +399,21 @@ defmodule Beaver.Build.Compiler do
 
     case read_cached_lto_parts(dir, manifest) do
       {:ok, paths, total_bytes} ->
-        unit = %{
-          id: "lto",
-          key: lto_key,
-          path: hd(paths),
-          object: <<>>,
-          size_bytes: total_bytes,
-          cached?: true,
-          metrics: %{},
-          metadata: %{}
-        }
-
-        {unit, paths}
+        {lto_unit(lto_key, hd(paths), total_bytes, true, %{}), paths}
 
       :miss ->
         lto_opts =
-          [
-            opt_level: level(config, opts),
-            pic: true,
-            exports: exports,
-            partitions: partitions,
-            max_threads: max_threads,
-            return_metrics: true
-          ] ++ Keyword.take(opts, @object_options)
+          Keyword.merge(
+            [
+              opt_level: level(config, opts),
+              pic: true,
+              exports: exports,
+              partitions: partitions,
+              max_threads: max_threads,
+              return_metrics: true
+            ],
+            Keyword.take(opts, @object_options)
+          )
 
         {:ok, objects, metrics} =
           bc_units
@@ -431,40 +421,46 @@ defmodule Beaver.Build.Compiler do
           |> Enum.map(& &1.object)
           |> LLVMIR.link_and_compile_objects(lto_opts)
 
-        File.mkdir_p!(dir)
-
-        part_meta =
-          objects
-          |> Enum.with_index()
-          |> Enum.map(fn {bytes, idx} ->
-            name = "#{lto_key}_p#{idx}.o"
-            path = Path.join(dir, name)
-            ArtifactCache.write_atomic!(path, bytes)
-            {path, %{"file" => name, "sha256" => sha256(bytes), "size_bytes" => byte_size(bytes)}}
-          end)
-
-        paths = Enum.map(part_meta, &elem(&1, 0))
-        parts = Enum.map(part_meta, &elem(&1, 1))
-        total_bytes = Enum.reduce(objects, 0, &(&2 + byte_size(&1)))
-
-        ArtifactCache.write_atomic!(
-          manifest,
-          JSON.encode!(%{id: "lto", key: lto_key, parts: parts, size_bytes: total_bytes, metadata: %{}})
-        )
-
-        unit = %{
-          id: "lto",
-          key: lto_key,
-          path: hd(paths),
-          object: <<>>,
-          size_bytes: total_bytes,
-          cached?: false,
-          metrics: metrics,
-          metadata: %{}
-        }
-
-        {unit, paths}
+        {paths, total_bytes} = write_lto_parts!(dir, manifest, lto_key, objects)
+        {lto_unit(lto_key, hd(paths), total_bytes, false, metrics), paths}
     end
+  end
+
+  defp lto_unit(key, path, size_bytes, cached?, metrics),
+    do: %{
+      id: "lto",
+      key: key,
+      path: path,
+      object: <<>>,
+      size_bytes: size_bytes,
+      cached?: cached?,
+      metrics: metrics,
+      metadata: %{}
+    }
+
+  defp write_lto_parts!(dir, manifest, lto_key, objects) do
+    File.mkdir_p!(dir)
+
+    part_meta =
+      objects
+      |> Enum.with_index()
+      |> Enum.map(fn {bytes, idx} ->
+        name = "#{lto_key}_p#{idx}.o"
+        path = Path.join(dir, name)
+        ArtifactCache.write_atomic!(path, bytes)
+        {path, %{"file" => name, "sha256" => sha256(bytes), "size_bytes" => byte_size(bytes)}}
+      end)
+
+    paths = Enum.map(part_meta, &elem(&1, 0))
+    parts = Enum.map(part_meta, &elem(&1, 1))
+    total_bytes = Enum.reduce(objects, 0, &(&2 + byte_size(&1)))
+
+    ArtifactCache.write_atomic!(
+      manifest,
+      JSON.encode!(%{id: "lto", key: lto_key, parts: parts, size_bytes: total_bytes, metadata: %{}})
+    )
+
+    {paths, total_bytes}
   end
 
   defp read_cached_lto_parts(dir, manifest) do
@@ -534,10 +530,17 @@ defmodule Beaver.Build.Compiler do
 
     verifier = Keyword.get(opts, :verifier, Map.get(config, :verifier, true))
 
+    dissolve = Keyword.get(opts, :dissolve, :auto)
+
     [
       cache_dir: cache,
-      lower: Keyword.get(opts, :lower, &lower_guest!(config, &1, Keyword.get(opts, :import_runtime, true))),
-      passes: config.passes,
+      lower:
+        Keyword.get(
+          opts,
+          :lower,
+          &lower_guest!(config, &1, Keyword.get(opts, :import_runtime, true), verifier, dissolve)
+        ),
+      passes: Keyword.get(opts, :passes, config.passes),
       pass_opts: [verifier: verifier],
       opt_level: level(config, opts),
       pic: true,
@@ -547,8 +550,11 @@ defmodule Beaver.Build.Compiler do
 
   defp level(config, opts), do: config.profiles[opts[:profile]] || opts[:opt_level] || 2
 
-  defp lower_guest!(config, module, import_runtime?),
-    do: module |> config.templates.ensure_declarations!() |> config.patterns.lower!(import_runtime: import_runtime?)
+  defp lower_guest!(config, module, import_runtime?, verifier, dissolve),
+    do:
+      module
+      |> config.templates.ensure_declarations!()
+      |> config.patterns.lower!(import_runtime: import_runtime?, verify: verifier, dissolve: dissolve)
 
   defp run_passes!(config, module) do
     verifier = Map.get(config, :verifier, true)

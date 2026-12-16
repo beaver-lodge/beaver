@@ -8,6 +8,7 @@ defmodule Beaver.Pattern.PDL.Pipeline do
   alias Beaver.MLIR.{Rewrite, SymbolTable}
   alias Beaver.Pattern.PDL
   @dissolve ~w(inline sccp canonicalize cse symbol-dce)
+  @dissolve_inline ~w(inline symbol-dce)
   @cleanup ~w(sccp canonicalize cse symbol-dce)
   @doc "Defines a lowering facade over a rule supplier, runtime provider, template provider and policy."
   defmacro __using__(opts) do
@@ -101,9 +102,10 @@ defmodule Beaver.Pattern.PDL.Pipeline do
     end
 
     passes = passes(Keyword.get(opts, :dissolve, :auto), imports != [], changed? or selected != [])
-    if passes != [], do: Enum.reduce(passes, module, &Composer.append(&2, &1)) |> Composer.run!()
+    verify? = Keyword.get(opts, :verify, true)
+    if passes != [], do: Enum.reduce(passes, module, &Composer.append(&2, &1)) |> Composer.run!(verifier: verify?)
     if opts[:import_runtime], do: templates.import_runtime!(module)
-    MLIR.verify!(module)
+    if verify?, do: MLIR.verify!(module), else: module
   end
 
   defp selection!(module, refs, runtime, ns, layers, opts, policy) do
@@ -143,6 +145,9 @@ defmodule Beaver.Pattern.PDL.Pipeline do
   end
 
   defp passes(true, _, _), do: @dissolve
+  defp passes(:inline, true, _), do: @dissolve_inline
+  defp passes(:inline, false, true), do: ~w(symbol-dce)
+  defp passes(:inline, false, false), do: []
   defp passes(false, _, _), do: []
   defp passes(:auto, true, _), do: @dissolve
   defp passes(:auto, false, true), do: @cleanup

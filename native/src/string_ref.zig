@@ -13,6 +13,7 @@ pub fn get_binary_as_string_ref(env: beam.env, term: beam.term) !mlir_capi.Strin
 const print_nif_prefix = "beaver_raw_to_string_";
 pub const TextBuffer = std.array_list.Managed(u8);
 pub fn collectStringRef(s: mlir_capi.StringRef.T, user_data: ?*anyopaque) callconv(.c) void {
+    if (s.length == 0) return;
     const buffer: *TextBuffer = @ptrCast(@alignCast(user_data orelse return));
     buffer.appendSlice(s.data[0..s.length]) catch @panic("failed to collect MLIR text");
 }
@@ -74,6 +75,7 @@ pub const Printer = struct {
     };
 };
 fn string_ref_to_binary(env: beam.env, s: mlir_capi.StringRef.T) beam.term {
+    if (s.length == 0) return beam.make_slice(env, &.{});
     return beam.make_slice(env, s.data[0..s.length]);
 }
 // collect multiple MLIR StringRef as a list of erlang binary
@@ -105,8 +107,9 @@ fn beaver_raw_get_string_ref(env: beam.env, _: c_int, args: [*c]const beam.term)
     const DataT = [*c]u8;
     var bin: beam.binary = undefined;
     if (0 == e.enif_inspect_binary(env, args[0], &bin)) return Error.NotBinary;
-    const ptr: ?*anyopaque = e.enif_alloc_resource(mlir_capi.StringRef.resource.t, @sizeOf(StructT) + bin.size + 1);
+    const ptr: ?*anyopaque = e.enif_alloc_resource(mlir_capi.StringRef.resource.typeHandle(), @sizeOf(StructT) + bin.size + 1);
     if (ptr == null) return Error.ResAllocFailure;
+    defer e.enif_release_resource(ptr);
     var dptr: DataT = @ptrCast(ptr);
     dptr += @sizeOf(StructT);
     const sptr: *StructT = @ptrCast(@alignCast(ptr));

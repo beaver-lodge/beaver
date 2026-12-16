@@ -38,6 +38,14 @@ defmodule Beaver.MLIR.Template.Registers do
         signatures: &signature_symbol?/1,
         templates: &template_symbol?/2
 
+      def runtime_source(profile) do
+        revision = Enum.map(@template_dependencies, & &1.__info__(:md5))
+
+        Beaver.Build.ArtifactCache.fetch_revision(__MODULE__, {:runtime_source, profile}, revision, fn ->
+          unquote(__MODULE__).runtime_source(Map.put(@registers, :profile, profile))
+        end)
+      end
+
       defp template_symbol?(name, :inline), do: inline_template_symbol?(name)
 
       defp template_symbol?(name, :runtime),

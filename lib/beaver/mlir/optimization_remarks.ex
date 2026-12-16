@@ -5,7 +5,7 @@ defmodule Beaver.MLIR.OptimizationRemarks do
   :final` remarks. The context owns the callback and releases it on finalization or destruction. Attach/finalize
   only while no other thread is using the context.
   """
-  alias Beaver.MLIR.{CAPI, Context, Location, StringRef}
+  alias Beaver.MLIR.{CAPI, Context, Location}
   alias Beaver.Native
   @kinds %{passed: 1, missed: 2, failure: 3, analysis: 4}
   def enabled?(%Context{} = ctx), do: CAPI.beaverContextHasOptimizationRemarks(ctx) |> Native.to_term()
@@ -51,6 +51,6 @@ defmodule Beaver.MLIR.OptimizationRemarks do
 
     args = Enum.map(Keyword.fetch!(opts, :args), fn {key, value} -> [to_string(key), to_string(value)] end)
     payload = opts |> Map.new() |> Map.merge(%{kind: Map.fetch!(@kinds, kind), name: name, args: args})
-    CAPI.beaverEmitOptimizationRemark(location, StringRef.create(JSON.encode!(payload))) |> Native.to_term()
+    CAPI.beaverEmitOptimizationRemark(location, JSON.encode!(payload)) |> Native.to_term()
   end
 end

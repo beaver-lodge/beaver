@@ -105,7 +105,7 @@ defmodule Beaver.Slang do
   end
 
   defp creator_env do
-    quote(do: [ip: Beaver.Env.block(), ctx: Beaver.Env.context(), loc: Kernel.var!(slang_internal_source_loc)])
+    quote(do: Kernel.var!(slang_internal_env))
   end
 
   @doc false
@@ -128,12 +128,44 @@ defmodule Beaver.Slang do
   def create_constraint(%MLIR.Value{} = v, _opts), do: v
 
   def create_constraint(t, opts) do
-    use Beaver
+    create_is(t, opts)
+  end
 
-    mlir ctx: opts[:ctx], ip: Deferred.fetch_insertion_point(opts) do
-      loc = constraint_location(opts, Beaver.Env.context())
-      Beaver.MLIR.Dialect.IRDL.is([loc, expected: t]) >>> ~t{!irdl.attribute}
-    end
+  @doc false
+  def create_any(opts) do
+    Deferred.from_opts(opts, fn ctx ->
+      mlir ctx: ctx, ip: Deferred.fetch_insertion_point(opts) do
+        loc = constraint_location(opts, ctx)
+        IRDL.any(loc) >>> ~t{!irdl.attribute}
+      end
+    end)
+  end
+
+  @doc false
+  def create_is(t, opts) do
+    Deferred.from_opts(opts, fn ctx ->
+      mlir ctx: ctx, ip: Deferred.fetch_insertion_point(opts) do
+        loc = constraint_location(opts, ctx)
+        IRDL.is([loc, expected: t]) >>> ~t{!irdl.attribute}
+      end
+    end)
+  end
+
+  @doc false
+  def create_combine(kind, types, opts) when kind in [:any_of, :all_of] do
+    Deferred.from_opts(opts, fn ctx ->
+      ip = Deferred.fetch_insertion_point(opts)
+      loc = constraint_location(opts, ctx)
+      local = [ctx: ctx, ip: ip, loc: loc]
+      constraints = for type <- types, do: create_constraint(type, local)
+
+      mlir ctx: ctx, ip: ip do
+        case kind do
+          :any_of -> IRDL.any_of([loc | constraints]) >>> ~t{!irdl.attribute}
+          :all_of -> IRDL.all_of([loc | constraints]) >>> ~t{!irdl.attribute}
+        end
+      end
+    end)
   end
 
   defp emit_declaration(op, values, names, opts, extra) do
@@ -428,27 +460,17 @@ defmodule Beaver.Slang do
     traits = Beaver.MLIR.Trait.normalize!(opts[:traits])
     interfaces = normalize_interfaces!(opts[:interfaces])
 
+    regions_ast =
+      if region_values == [] do
+        []
+      else
+        quote(do: Beaver.Slang.gen_region(unquote(region_values), block, ctx, Kernel.var!(slang_internal_source_loc)))
+      end
+
     quote do
       Module.put_attribute(__MODULE__, unquote(attr_name), unquote(name))
       @__slang__creator__ {unquote(op), __MODULE__, unquote(creator)}
-      unquote_splicing(
-        if op == :operation do
-          [
-            quote do
-              @__slang__op_meta__ {unquote(name), unquote(opts[:layer]),
-                                   Beaver.Slang.__normalize_op_metadata__!(unquote(opts[:metadata]))}
-            end
-          ]
-        else
-          []
-        end
-      )
-
-      unquote_splicing(
-        for {key, values} <- [__slang__trait__: traits, __slang__interface__: interfaces], values != [] do
-          quote(do: Module.put_attribute(__MODULE__, unquote(key), {unquote(name), unquote(values)}))
-        end
-      )
+      unquote_splicing(emit_op_meta_attrs_ast(op, name, opts, traits, interfaces))
 
       def unquote(creator)(opts) do
         Beaver.Slang.run_creator(
@@ -456,20 +478,20 @@ defmodule Beaver.Slang do
           unquote(op),
           unquote(args_op),
           fn block, ctx ->
-            use Beaver
+            alias Beaver.MLIR
+            alias Beaver.MLIR.{Attribute, ODS, Type}
+            import Beaver.Sigils
 
-            mlir ip: block, ctx: ctx do
-              Kernel.var!(slang_internal_source_loc) =
-                Beaver.Slang.constraint_location(unquote(Macro.escape(creator_opts)), ctx)
+            Kernel.var!(slang_internal_source_loc) =
+              Beaver.Slang.constraint_location(unquote(Macro.escape(creator_opts)), ctx)
 
-              unquote_splicing(input_constrains)
-              unquote_splicing(attribute_constraints)
+            Kernel.var!(slang_internal_env) = [ip: block, ctx: ctx, loc: Kernel.var!(slang_internal_source_loc)]
+            _ = {block, ctx, Kernel.var!(slang_internal_env)}
+            unquote_splicing(input_constrains)
+            unquote_splicing(attribute_constraints)
+            regions = unquote(regions_ast)
 
-              regions =
-                Beaver.Slang.gen_region(unquote(region_values), block, ctx, Kernel.var!(slang_internal_source_loc))
-
-              {[unquote_splicing(args_var_ast)], unquote(result_ast), [unquote_splicing(attribute_vars)], regions}
-            end
+            {[unquote_splicing(args_var_ast)], unquote(result_ast), [unquote_splicing(attribute_vars)], regions}
           end,
           opts ++ unquote(Macro.escape(creator_opts))
         )
@@ -503,7 +525,7 @@ defmodule Beaver.Slang do
           :attribute -> :beaverIRDLGetDefinedAttr
           :type -> :beaverIRDLGetDefinedType
         end,
-        [StringRef.create(dialect), StringRef.create(name), params]
+        [StringRef.arg(dialect), StringRef.arg(name), params]
       )
     end)
   end
@@ -582,7 +604,14 @@ defmodule Beaver.Slang do
     unless is_list(expanded_specs),
       do: raise(ArgumentError, "defops expects a list of operation specifications, got: #{Macro.to_string(specs)}")
 
-    decls = Enum.map(expanded_specs, &expand_table_op!(&1, expanded_shared))
+    local_elements =
+      MapSet.new(
+        (Module.get_attribute(__CALLER__.module, :__slang__type__) || []) ++
+          (Module.get_attribute(__CALLER__.module, :__slang__attribute__) || [])
+      )
+
+    source = %{file: __CALLER__.file, line: __CALLER__.line}
+    decls = Enum.map(expanded_specs, &compile_or_expand_table_op!(&1, expanded_shared, source, local_elements))
 
     quote do
       (unquote_splicing(decls))
@@ -600,12 +629,15 @@ defmodule Beaver.Slang do
     quote do
       @slang_alias unquote(alias_name)
       def unquote(alias_name)(opts) do
-        use Beaver
-
-        mlir ctx: opts[:ctx], ip: Deferred.fetch_insertion_point(opts) do
-          Kernel.var!(slang_internal_source_loc) = Beaver.Slang.constraint_location(opts, Beaver.Env.context())
-          unquote(block[:do]) |> Beaver.Slang.create_parametric(unquote(creator_env()))
-        end
+        alias Beaver.MLIR
+        alias Beaver.MLIR.{Attribute, ODS, Type}
+        import Beaver.Sigils
+        ctx = opts[:ctx]
+        ip = Beaver.Deferred.fetch_insertion_point(opts)
+        Kernel.var!(slang_internal_source_loc) = Beaver.Slang.constraint_location(opts, ctx)
+        Kernel.var!(slang_internal_env) = [ip: ip, ctx: ctx, loc: Kernel.var!(slang_internal_source_loc)]
+        _ = Kernel.var!(slang_internal_env)
+        unquote(block[:do]) |> Beaver.Slang.create_parametric(Kernel.var!(slang_internal_env))
       end
     end
   end
@@ -624,22 +656,9 @@ defmodule Beaver.Slang do
   """
   defmacro defalias(call, block), do: gen_constraint(call, block)
   @doc "Generates an `irdl.any_of` constraint."
-  defmacro any_of(types), do: combine_constraints(:any_of, types)
+  defmacro any_of(types), do: quote(do: Beaver.Slang.create_combine(:any_of, unquote(types), unquote(creator_env())))
   @doc "Generates an `irdl.all_of` constraint."
-  defmacro all_of(types), do: combine_constraints(:all_of, types)
-
-  defp combine_constraints(operation, types) do
-    quote do
-      use Beaver
-
-      mlir do
-        types = for type <- unquote(types), do: Beaver.Slang.create_constraint(type, unquote(creator_env()))
-
-        Beaver.MLIR.Dialect.IRDL.unquote(operation)([Kernel.var!(slang_internal_source_loc) | types]) >>>
-          ~t{!irdl.attribute}
-      end
-    end
-  end
+  defmacro all_of(types), do: quote(do: Beaver.Slang.create_combine(:all_of, unquote(types), unquote(creator_env())))
 
   @doc false
   def create_base({:parametric, symbol, _values, _element}, opts), do: create_base({:base_ref, symbol}, opts)
@@ -670,24 +689,10 @@ defmodule Beaver.Slang do
   @doc "Marks an operand or result constraint as a required singleton."
   defmacro single(constraint), do: quote(do: {:single, unquote(constraint)})
   @doc "Generates an `irdl.is` constraint, typically for a type."
-  defmacro is(type) do
-    quote do
-      use Beaver
-
-      mlir do
-        Beaver.MLIR.Dialect.IRDL.is([Kernel.var!(slang_internal_source_loc), expected: unquote(type)]) >>>
-          ~t{!irdl.attribute}
-      end
-    end
-  end
+  defmacro is(type), do: quote(do: Beaver.Slang.create_is(unquote(type), unquote(creator_env())))
 
   @doc "Generates an `irdl.any` constraint."
-  defmacro any() do
-    quote do
-      use Beaver
-      mlir(do: Beaver.MLIR.Dialect.IRDL.any(Kernel.var!(slang_internal_source_loc)) >>> ~t{!irdl.attribute})
-    end
-  end
+  defmacro any(), do: quote(do: Beaver.Slang.create_any(unquote(creator_env())))
 
   @doc false
   def create_parametric({:parametric, symbol, values, _}, opts) do
@@ -709,9 +714,8 @@ defmodule Beaver.Slang do
           IRDL.dialect sym_name: ~a/#{name}/s do
             region do
               block _dialect() do
-                for {_type, m, f} <- creators do
-                  opts = [ctx: Beaver.Env.context(), ip: Beaver.Env.block()]
-                  apply(m, f, [opts])
+                for creator <- creators do
+                  run_dialect_creator(creator, ctx: Beaver.Env.context(), ip: Beaver.Env.block())
                 end
               end
             end
@@ -720,6 +724,53 @@ defmodule Beaver.Slang do
       end
     end)
   end
+
+  defp run_dialect_creator({:table_op, m, spec}, local_opts), do: run_table_op(m, spec, local_opts)
+  defp run_dialect_creator({_type, m, f}, local_opts), do: apply(m, f, [local_opts])
+
+  @doc false
+  def run_table_op(mod, {name, op_specs, res_specs, attr_specs, creator_opts}, opts) do
+    run_creator(
+      name,
+      :operation,
+      :operands,
+      fn block, ctx ->
+        loc = constraint_location(creator_opts, ctx)
+        env = [ip: block, ctx: ctx, loc: loc]
+        args = Enum.map(op_specs, &eval_table_constraint(&1, mod, env))
+        rets = Enum.map(res_specs, &eval_table_constraint(&1, mod, env))
+        attrs = Enum.map(attr_specs, &eval_table_constraint(&1, mod, env))
+        {args, rets, attrs, []}
+      end,
+      opts ++ creator_opts
+    )
+  end
+
+  defp eval_table_constraint(:any, _mod, env), do: create_any(env)
+
+  defp eval_table_constraint({:builtin_type, type}, _mod, env),
+    do: create_constraint(apply(MLIR.Type, type, []), env)
+
+  defp eval_table_constraint({:pin, atom}, mod, env), do: apply(mod, get_alias_name(atom), [env])
+  defp eval_table_constraint({:type, str}, _mod, env), do: create_constraint(MLIR.Type.get(str), env)
+  defp eval_table_constraint({:base_name, str}, _mod, env), do: create_base(str, env)
+
+  defp eval_table_constraint({:base_ref, elem_name}, mod, env) do
+    sym = Attribute.symbol_ref(mod.__slang_dialect_name__(), [elem_name])
+    create_base({:base_ref, sym}, env)
+  end
+
+  defp eval_table_constraint({tag, inner}, mod, env) when tag in @variadic_tags,
+    do: {tag, eval_table_constraint(inner, mod, env)}
+
+  defp eval_table_constraint({comb, list}, mod, env) when comb in [:any_of, :all_of],
+    do: create_combine(comb, Enum.map(list, &eval_table_constraint(&1, mod, env)), env)
+
+  defp eval_table_constraint({:is, {:builtin_type, type}}, _mod, env),
+    do: create_is(apply(MLIR.Type, type, []), env)
+
+  defp eval_table_constraint({:is, {:type, str}}, _mod, env),
+    do: create_is(MLIR.Type.get(str), env)
 
   @external_interfaces ~w(memory_effects conditionally_speculatable transform_op pattern_descriptor)a
   defp normalize_interfaces!(nil), do: []
@@ -754,15 +805,7 @@ defmodule Beaver.Slang do
       end)
 
   defp compute_schema_digest(mod) do
-    ir_text =
-      MLIR.Context.with_context(fn ctx ->
-        mod
-        |> apply(:__slang_dialect__, [ctx])
-        |> Beaver.MLIR.Transform.canonicalize()
-        |> Beaver.Composer.run!()
-        |> MLIR.verify!()
-        |> MLIR.Module.with_module(fn irdl_mod -> MLIR.to_string(irdl_mod, generic: true) end)
-      end)
+    ir_text = with_verified_irdl_module(mod, &MLIR.to_string(&1, generic: true))
 
     trait_summary =
       Enum.map(mod.__slang_traits__(), fn {op, decls} ->
@@ -843,6 +886,172 @@ defmodule Beaver.Slang do
     end
   end
 
+  @table_builtin_types ~w(i1 i8 i16 i32 i64 i128 index f16 bf16 f32 f64)a
+
+  defp compile_or_expand_table_op!(entry, shared_opts, source, local_elements) do
+    {op_name, operands, results, attributes, op_opts} = unpack_table_op!(entry)
+    merged_opts = merge_table_op_opts(shared_opts, op_opts)
+
+    if is_nil(merged_opts[:regions]) and is_list(operands) and is_list(results) and is_list(attributes || []) do
+      with {:ok, op_specs, op_names} <-
+             compile_table_items(operands, merged_opts[:operand_names], "operands", local_elements),
+           {:ok, res_specs, res_names} <-
+             compile_table_items(results, merged_opts[:result_names], "result", local_elements),
+           {:ok, attr_specs, attr_names} <- compile_table_attrs(attributes || [], local_elements) do
+        emit_table_op_ast(
+          op_name,
+          {op_specs, res_specs, attr_specs},
+          {op_names, res_names, attr_names},
+          merged_opts,
+          source
+        )
+      else
+        :fallback -> expand_table_op!(entry, shared_opts)
+      end
+    else
+      expand_table_op!(entry, shared_opts)
+    end
+  end
+
+  defp emit_table_op_ast(
+         op_name,
+         {op_specs, res_specs, attr_specs},
+         {op_names, res_names, attr_names},
+         merged_opts,
+         source
+       ) do
+    name = Atom.to_string(op_name)
+    {op_names, res_names, attr_names, region_names} = uniquify_declaration_names(op_names, res_names, attr_names, [])
+
+    creator_opts = [
+      return_op: :results,
+      need_variadicity: true,
+      source: source,
+      argument_names: op_names,
+      result_names: res_names,
+      attribute_names: attr_names,
+      region_names: region_names
+    ]
+
+    traits = Beaver.MLIR.Trait.normalize!(merged_opts[:traits])
+    interfaces = normalize_interfaces!(merged_opts[:interfaces])
+    spec = {name, op_specs, res_specs, attr_specs, creator_opts}
+
+    quote do
+      Module.put_attribute(__MODULE__, :__slang__operation__, unquote(name))
+      @__slang__creator__ {:table_op, __MODULE__, unquote(Macro.escape(spec))}
+      unquote_splicing(emit_op_meta_attrs_ast(:operation, name, merged_opts, traits, interfaces))
+    end
+  end
+
+  defp emit_op_meta_attrs_ast(op, name, opts, traits, interfaces) do
+    meta =
+      if op == :operation do
+        [
+          quote do
+            @__slang__op_meta__ {unquote(name), unquote(opts[:layer]),
+                                 Beaver.Slang.__normalize_op_metadata__!(unquote(opts[:metadata]))}
+          end
+        ]
+      else
+        []
+      end
+
+    extras =
+      for {key, values} <- [__slang__trait__: traits, __slang__interface__: interfaces], values != [] do
+        quote(do: Module.put_attribute(__MODULE__, unquote(key), {unquote(name), unquote(values)}))
+      end
+
+    meta ++ extras
+  end
+
+  defp split_table_named_items(items, explicit_names) do
+    if items != [] and named_value_keyword?(items) do
+      if explicit_names, do: raise(ArgumentError, "cannot combine named defops items with explicit *_names option")
+      {:named, Enum.map(items, &elem(&1, 1)), Enum.map(items, &elem(&1, 0))}
+    else
+      {:positional, items, explicit_names}
+    end
+  end
+
+  defp compile_table_items(items, explicit_names, prefix, local_elements) do
+    {raw_specs, names} =
+      case split_table_named_items(items, explicit_names) do
+        {:named, vals, keys} ->
+          {vals, Enum.map(keys, &normalize_name!/1)}
+
+        {:positional, vals, nil} ->
+          {vals, Enum.with_index(vals, fn _, i -> "#{prefix}_#{i + 1}" end) |> uniquify_names()}
+
+        {:positional, vals, names} ->
+          {vals, normalize_names!(vals, names, prefix)}
+      end
+
+    case compile_table_constraint_list(raw_specs, local_elements) do
+      {:ok, specs} -> {:ok, specs, names}
+      :fallback -> :fallback
+    end
+  end
+
+  defp compile_table_attrs(attrs, local_elements) do
+    names = Enum.map(attrs, fn {k, _} -> normalize_name!(k) end)
+    raw_specs = Enum.map(attrs, &elem(&1, 1))
+
+    case compile_table_constraint_list(raw_specs, local_elements) do
+      {:ok, specs} -> {:ok, specs, names}
+      :fallback -> :fallback
+    end
+  end
+
+  defp compile_table_constraint_list(list, local_elements) do
+    Enum.reduce_while(list, {:ok, []}, fn item, {:ok, acc} ->
+      case compile_table_constraint(item, local_elements) do
+        {:ok, spec} -> {:cont, {:ok, [spec | acc]}}
+        :fallback -> {:halt, :fallback}
+      end
+    end)
+    |> case do
+      {:ok, rev} -> {:ok, Enum.reverse(rev)}
+      :fallback -> :fallback
+    end
+  end
+
+  defp compile_table_constraint(:any, _local), do: {:ok, :any}
+  defp compile_table_constraint(type, _local) when type in @table_builtin_types, do: {:ok, {:builtin_type, type}}
+  defp compile_table_constraint(pin, _local) when is_atom(pin) and pin not in [true, false, nil], do: {:ok, {:pin, pin}}
+  defp compile_table_constraint({:pin, pin}, _local) when is_atom(pin), do: {:ok, {:pin, pin}}
+  defp compile_table_constraint({:type, str}, _local) when is_binary(str), do: {:ok, {:type, str}}
+
+  defp compile_table_constraint(str, _local) when is_binary(str) do
+    if String.starts_with?(str, ["#", "!"]) and not String.contains?(str, "<"),
+      do: {:ok, {:base_name, str}},
+      else: {:ok, {:type, str}}
+  end
+
+  defp compile_table_constraint({tag, inner}, local) when tag in @variadic_tags do
+    with {:ok, spec} <- compile_table_constraint(inner, local), do: {:ok, {tag, spec}}
+  end
+
+  defp compile_table_constraint({:base, str}, _local) when is_binary(str), do: {:ok, {:base_name, str}}
+
+  defp compile_table_constraint({:base, {name, _, args}}, local) when is_atom(name) and is_list(args) do
+    s = Atom.to_string(name)
+    if MapSet.member?(local, s), do: {:ok, {:base_ref, s}}, else: :fallback
+  end
+
+  defp compile_table_constraint({comb, list}, local) when comb in [:any_of, :all_of] and is_list(list) do
+    with {:ok, specs} <- compile_table_constraint_list(list, local), do: {:ok, {comb, specs}}
+  end
+
+  defp compile_table_constraint({:is, inner}, local) do
+    case compile_table_constraint(inner, local) do
+      {:ok, spec} when elem(spec, 0) in [:builtin_type, :type] -> {:ok, {:is, spec}}
+      _ -> :fallback
+    end
+  end
+
+  defp compile_table_constraint(_other, _local), do: :fallback
+
   defp expand_table_op!(entry, shared_opts) do
     {op_name, operands, results, attributes, op_opts} = unpack_table_op!(entry)
     merged_opts = merge_table_op_opts(shared_opts, op_opts)
@@ -903,19 +1112,15 @@ defmodule Beaver.Slang do
   defp to_op_atom!(s) when is_binary(s) and s != "", do: String.to_atom(s)
 
   defp expand_table_items!(items, explicit_names) when is_list(items) do
-    if items != [] and named_value_keyword?(items) do
-      if explicit_names, do: raise(ArgumentError, "cannot combine named defops items with explicit *_names option")
-      names = Enum.map(items, fn {k, _} -> to_string(k) end)
-      asts = Enum.map(items, fn {_, spec} -> expand_table_constraint(spec) end)
-      {asts, names}
-    else
-      {Enum.map(items, &expand_table_constraint/1), explicit_names}
+    case split_table_named_items(items, explicit_names) do
+      {:named, vals, keys} -> {Enum.map(vals, &expand_table_constraint/1), Enum.map(keys, &to_string/1)}
+      {:positional, vals, names} -> {Enum.map(vals, &expand_table_constraint/1), names}
     end
   end
 
   defp expand_table_constraint(:any), do: quote(do: Beaver.Slang.any())
 
-  defp expand_table_constraint(type) when type in ~w(i1 i8 i16 i32 i64 i128 index f16 bf16 f32 f64)a,
+  defp expand_table_constraint(type) when type in @table_builtin_types,
     do: quote(do: Beaver.MLIR.Type.unquote(type)())
 
   defp expand_table_constraint(pin) when is_atom(pin) and pin not in [true, false, nil],
@@ -930,7 +1135,7 @@ defmodule Beaver.Slang do
       else: quote(do: Beaver.MLIR.Type.get(unquote(str)))
   end
 
-  defp expand_table_constraint({tag, inner}) when tag in [:variadic, :optional, :single] do
+  defp expand_table_constraint({tag, inner}) when tag in @variadic_tags do
     expanded = expand_table_constraint(inner)
     quote(do: Beaver.Slang.unquote(tag)(unquote(expanded)))
   end
@@ -952,26 +1157,46 @@ defmodule Beaver.Slang do
   def load(ctx, mod) when is_atom(mod) do
     dialect_name = mod.__slang_dialect_name__()
 
-    result =
-      if dynamic_dialect_loaded?(ctx, dialect_name),
-        do: CAPI.beaverLogicalResultSuccess(),
-        else:
-          apply(mod, :__slang_dialect__, [ctx])
-          |> Beaver.MLIR.Transform.canonicalize()
-          |> Beaver.Composer.run!()
-          |> MLIR.verify!()
-          |> CAPI.mlirLoadIRDLDialects()
+    if dynamic_dialect_loaded?(ctx, dialect_name) do
+      CAPI.beaverLogicalResultSuccess()
+    else
+      bytecode = cached_irdl_bytecode(mod)
+      result = load_cached_irdl(ctx, bytecode)
 
-    if MLIR.LogicalResult.success?(result) do
-      Beaver.MLIR.Trait.attach_all(ctx, dialect_name, mod.__slang_traits__())
-      Beaver.MLIR.ExternalInterface.attach_all(ctx, dialect_name, mod.__slang_interfaces__())
+      if MLIR.LogicalResult.success?(result) do
+        Beaver.MLIR.Trait.attach_all(ctx, dialect_name, mod.__slang_traits__())
+        Beaver.MLIR.ExternalInterface.attach_all(ctx, dialect_name, mod.__slang_interfaces__())
+      end
+
+      result
     end
+  end
 
-    result
+  defp cached_irdl_bytecode(mod) do
+    Beaver.Build.ArtifactCache.fetch_revision(__MODULE__, {:irdl_bytecode, mod}, mod.__info__(:md5), fn ->
+      with_verified_irdl_module(mod, &MLIR.Bytecode.write!/1)
+    end)
+  end
+
+  defp with_verified_irdl_module(mod, fun) do
+    MLIR.Context.with_context(fn ctx ->
+      mod
+      |> apply(:__slang_dialect__, [ctx])
+      |> Beaver.MLIR.Transform.canonicalize()
+      |> Beaver.Composer.run!()
+      |> MLIR.verify!()
+      |> MLIR.Module.with_module(fun)
+    end)
+  end
+
+  defp load_cached_irdl(ctx, bytecode) do
+    mod = CAPI.mlirModuleCreateParse(ctx, StringRef.arg(bytecode))
+    if MLIR.null?(mod), do: raise(ArgumentError, "failed to parse cached IRDL bytecode")
+    Native.with_resource(mod, &MLIR.Module.destroy/1, &CAPI.mlirLoadIRDLDialects/1)
   end
 
   defp dynamic_dialect_loaded?(ctx, dialect_name) do
-    dialect = CAPI.mlirContextGetLoadedDialect(ctx, StringRef.create(dialect_name))
+    dialect = CAPI.mlirContextGetLoadedDialect(ctx, StringRef.arg(dialect_name))
 
     if CAPI.beaverIsNullDialect(dialect) |> Beaver.Native.to_term() do
       false

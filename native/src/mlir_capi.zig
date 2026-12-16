@@ -36,7 +36,41 @@ fn MLIRKind2(comptime s: []const u8, comptime n: []const u8) type {
 pub const Type = MLIRKind("Type");
 pub const Pass = MLIRKind("Pass");
 pub const LogicalResult = MLIRKind("LogicalResult");
-pub const StringRef = MLIRKind("StringRef");
+const StringRefBase = MLIRKind("StringRef");
+pub const StringRef = struct {
+    pub const module_name = StringRefBase.module_name;
+    pub const T = StringRefBase.T;
+    pub const Ptr = StringRefBase.Ptr;
+    pub const Array = StringRefBase.Array;
+    pub const nifs = StringRefBase.nifs;
+    pub const slots = StringRefBase.slots;
+    pub const open = StringRefBase.open;
+    pub const open_ptr = StringRefBase.open_ptr;
+    pub const open_array = StringRefBase.open_array;
+    pub const open_all = StringRefBase.open_all;
+    pub const resource = struct {
+        pub const name = StringRefBase.resource.name;
+        pub fn typeHandle() beam.resource_type {
+            return StringRefBase.resource.t;
+        }
+        pub fn make(env: beam.env, value: T) !beam.term {
+            return StringRefBase.resource.make(env, value);
+        }
+        pub fn make_kind(env: beam.env, value: T) !beam.term {
+            return StringRefBase.resource.make_kind(env, value);
+        }
+        pub fn fetch(env: beam.env, arg: beam.term) !T {
+            var bin: beam.binary = undefined;
+            if (e.enif_inspect_binary(env, arg, &bin) != 0) {
+                return c.mlirStringRefCreate(@ptrCast(bin.data), bin.size);
+            }
+            return StringRefBase.resource.fetch(env, arg);
+        }
+        pub fn fetch_ptr(env: beam.env, arg: beam.term) !Ptr.T {
+            return StringRefBase.resource.fetch_ptr(env, arg);
+        }
+    };
+};
 pub const Context = MLIRKind("Context");
 pub const Location = MLIRKind("Location");
 pub const Attribute = MLIRKind("Attribute");

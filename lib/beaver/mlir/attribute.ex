@@ -20,10 +20,8 @@ defmodule Beaver.MLIR.Attribute do
   end
 
   def get(attr_str, opts \\ []) when is_binary(attr_str) do
-    attr = StringRef.create(attr_str)
-
     Deferred.from_opts(opts, fn ctx ->
-      {attr, diagnostics} = mlirAttributeParseGetWithDiagnostics(ctx, ctx, attr)
+      {attr, diagnostics} = mlirAttributeParseGetWithDiagnostics(ctx, ctx, attr_str)
       if MLIR.null?(attr), do: raise_with_diagnostics(attr_str, diagnostics), else: attr
     end)
   end
@@ -84,8 +82,7 @@ defmodule Beaver.MLIR.Attribute do
 
     cond do
       Type.opaque?(element_type) or string_elements?(elements) ->
-        strings = elements |> Enum.map(&StringRef.create/1) |> Native.array(StringRef, mut: true)
-        mlirDenseElementsAttrStringGet(shaped_type, num_elements, strings)
+        StringRef.with_array(elements, [mut: true], &mlirDenseElementsAttrStringGet(shaped_type, num_elements, &1))
 
       attr_elements?(elements) ->
         attrs = Native.array(elements, Attribute)
@@ -115,10 +112,11 @@ defmodule Beaver.MLIR.Attribute do
   def dense_elements(elements, {t, width}, opts) when is_binary(elements) and t in [:i, :f] and is_integer(width) do
     Deferred.from_opts(opts, fn ctx ->
       et = apply(Type, t, [width, [ctx: ctx]])
-      str = StringRef.create(elements)
 
-      Type.ranked_tensor!([byte_size(elements)], et)
-      |> mlirDenseElementsAttrRawBufferGet(StringRef.length(str), StringRef.data(str) |> Native.Array.as_opaque())
+      StringRef.with_ref(elements, fn str ->
+        Type.ranked_tensor!([byte_size(elements)], et)
+        |> mlirDenseElementsAttrRawBufferGet(StringRef.length(str), StringRef.data(str) |> Native.Array.as_opaque())
+      end)
     end)
   end
 
@@ -204,7 +202,7 @@ defmodule Beaver.MLIR.Attribute do
     do: Deferred.from_opts(opts, &CAPI.beaver_raw_string_attr(&1.ref, str))
 
   def string(str, opts),
-    do: Deferred.from_opts(opts, &mlirStringAttrGet(&1, StringRef.create(str)))
+    do: Deferred.from_opts(opts, &mlirStringAttrGet(&1, StringRef.arg(str)))
 
   def type(%Deferred{} = type), do: Deferred.defer(&type(Deferred.resolve(type, &1)))
   def type(%Type{} = t), do: mlirTypeAttrGet(t)
@@ -238,12 +236,12 @@ defmodule Beaver.MLIR.Attribute do
   def unit(opts \\ []), do: Deferred.from_opts(opts, &mlirUnitAttrGet(&1))
 
   def flat_symbol_ref(symbol, opts \\ []) do
-    symbol = StringRef.create(symbol)
+    symbol = StringRef.arg(symbol)
     Deferred.from_opts(opts, &mlirFlatSymbolRefAttrGet(&1, symbol))
   end
 
   def symbol_ref(symbol, nested_symbols \\ [], opts \\ []) do
-    symbol = StringRef.create(symbol)
+    symbol = StringRef.arg(symbol)
 
     Deferred.from_opts(
       opts,

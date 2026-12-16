@@ -163,9 +163,9 @@ public:
   }
   bool finish() {
     std::unique_lock<std::mutex> lock(mutex);
-    // A result may reach BEAM just before the worker retires its bookkeeping. Do not mistake that tiny completion
-    // window for outstanding user work.
-    return ready.wait_for(lock, std::chrono::milliseconds(10), [this] { return active == 0 && queue.empty(); });
+    // A result may reach BEAM just before the worker retires its bookkeeping. Allow enough headroom
+    // for OS/cgroup CPU-quota scheduling slices without mistaking teardown lag for outstanding work.
+    return ready.wait_for(lock, std::chrono::milliseconds(1000), [this] { return active == 0 && queue.empty(); });
   }
   void snapshot(uint64_t *out) {
     std::lock_guard<std::mutex> lock(mutex);

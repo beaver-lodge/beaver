@@ -39,7 +39,7 @@ defmodule Beaver.Composer do
       Enum.each(fixed_point.pipeline, &add_pass(inner_pipeline, &1, ctx))
 
       beaverCreateCompositeFixedPointPass(
-        StringRef.create(fixed_point.name),
+        StringRef.arg(fixed_point.name),
         inner_pipeline,
         fixed_point.max_iterations,
         encode_convergence_failure_action(fixed_point.on_convergence_failure)
@@ -69,13 +69,13 @@ defmodule Beaver.Composer do
   end
 
   defp add_pipeline(%MLIR.OpPassManager{} = pm, pipeline_str) when is_binary(pipeline_str) do
-    {res, err} = Beaver.Printer.run(&mlirOpPassManagerAddPipeline(pm, StringRef.create(pipeline_str), &1, &2))
+    {res, err} = Beaver.Printer.run(&mlirOpPassManagerAddPipeline(pm, pipeline_str, &1, &2))
     if not MLIR.LogicalResult.success?(res), do: raise("Unexpected failure parsing pipeline: #{pipeline_str}, #{err}")
     pm
   end
 
   defp add_pass(pm, {op_name, passes}, ctx) when is_binary(op_name) and is_list(passes) do
-    npm = mlirOpPassManagerGetNestedUnder(pm, StringRef.create(op_name))
+    npm = mlirOpPassManagerGetNestedUnder(pm, op_name)
     for pass <- passes, do: add_pass(npm, pass, ctx)
   end
 
@@ -87,7 +87,7 @@ defmodule Beaver.Composer do
 
   defp to_pm(%__MODULE__{passes: passes, op: op, ctx: ctx}, anchor \\ "builtin.module") do
     ctx = ctx || MLIR.context(Operation.from_module(op))
-    pm = mlirPassManagerCreateOnOperation(ctx, StringRef.create(anchor))
+    pm = mlirPassManagerCreateOnOperation(ctx, StringRef.arg(anchor))
 
     try do
       root = mlirPassManagerGetAsOpPassManager(pm)
