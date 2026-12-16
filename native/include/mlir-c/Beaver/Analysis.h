@@ -34,6 +34,16 @@ MLIR_CAPI_EXPORTED bool beaverFindNonDominatingUses(MlirOperation func, BeaverNo
 typedef void (*BeaverLiveOutCallback)(uint64_t, uint64_t, void *);
 MLIR_CAPI_EXPORTED bool beaverBatchLiveOut(MlirOperation func, const MlirBlock *blocks, size_t numBlocks,
     const MlirValue *values, size_t numValues, BeaverLiveOutCallback callback, void *data);
+typedef struct {
+  MlirBlock block;
+  const MlirValue *hot;
+  const MlirValue *cold;
+  size_t count;
+} BeaverRestorePath;
+MLIR_CAPI_EXPORTED bool beaverRepairSSADominance(
+    MlirOperation func, const BeaverRestorePath *restores, size_t numRestores,
+    size_t promoteThreshold, MlirStringRef slotAttr, size_t *outRepairedCount,
+    MlirStringCallback errCallback, void *errData);
 MLIR_CAPI_EXPORTED MlirLogicalResult beaverConversionRun(
     unsigned mode, MlirOperation root, MlirConversionTarget target,
     MlirFrozenRewritePatternSet patterns, MlirConversionConfig config, MlirStringCallback report, void *data);

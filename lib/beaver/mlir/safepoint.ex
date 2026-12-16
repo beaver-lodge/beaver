@@ -1,10 +1,10 @@
 defmodule Beaver.MLIR.Safepoint do
   @moduledoc """
-  Native safepoint liveness analysis, conflict-free frame slot coloring, resumable CFG state-machine lowering (with
-  optional native LLVM frame-pointer materialization), and bounded-leaf fast-path cloning.
+  Unified native safepoint liveness analysis, conflict-free frame slot coloring, resumable CFG state-machine lowering,
+  two-stage cold-spill / custom-ABI resumable expansion, C++ SSA dominance repair, and bounded-leaf fast-path cloning.
   """
-  alias Beaver.{MLIR, Native, Walker}
-  alias Beaver.MLIR.{Attribute, Block, CAPI, IRRewriter, Operation, RewriterBase, SymbolTable, Value}
+  alias Beaver.{Composer, MLIR, Native, Walker}
+  alias Beaver.MLIR.{Attribute, Block, CAPI, IRRewriter, Operation, Region, RewriterBase, SymbolTable, Value}
 
   @type safepoint_entry() :: %{
           id: non_neg_integer(),
@@ -17,6 +17,17 @@ defmodule Beaver.MLIR.Safepoint do
           slot_types: [MLIR.Type.t()],
           value_slots: %{Value.t() => non_neg_integer()},
           safepoints: [safepoint_entry()]
+        }
+  @type restore_path() :: {Block.t(), [Value.t()], [Value.t()]}
+  @type dominance_repair_result() :: %{
+          repaired_count: non_neg_integer(),
+          unpromoted?: boolean()
+        }
+  @type resumable_point() :: Operation.t() | {term(), Operation.t()}
+  @type expand_result() :: %{
+          restores: %{optional(term()) => restore_path()},
+          repaired_count: non_neg_integer(),
+          unpromoted?: boolean()
         }
   @type safepoint_matcher() ::
           Operation.t()
@@ -62,6 +73,11 @@ defmodule Beaver.MLIR.Safepoint do
           {state_arg, frame_arg, slot_stride}
         )
 
+      if Keyword.get(opts, :promote, true) and
+           Enum.any?(Walker.find_ops(func_op, ["llvm.alloca"]), &(&1["beaver.recovery_slot"] != nil)) do
+        func_op |> Composer.append("sroa,mem2reg") |> Composer.run!(verifier: false)
+      end
+
       if Keyword.get(opts, :return_frame_bytes, false), do: {:ok, func_op, frame_bytes}, else: {:ok, func_op}
     rescue
       e -> {:error, e}
@@ -75,6 +91,267 @@ defmodule Beaver.MLIR.Safepoint do
       {:ok, op} -> op
       {:ok, op, frame_bytes} -> {op, frame_bytes}
       {:error, reason} -> raise ArgumentError, "failed to lower resumable CFG: #{inspect(reason)}"
+    end
+  end
+
+  @doc """
+  Repairs non-dominating SSA uses across resumable recovery edges inside `func_op` using Beaver's native C++ dominance
+  and liveness engine.
+
+  Each entry in `restores` is `{restore_block, hot_values, cold_values}` mapping original SSA values to their restored
+  counterparts along that cold recovery path. Automatically inverts `arith.extui`/`llvm.zext` (`i1 -> iN`), reconstructs
+  complete `!llvm.struct<...>` aggregates from extracted fields, and rematerializes pure defining expressions while
+  rejecting side-effecting calls and alloca-backed loads.
+
+  Options:
+  - `:promote` — run MLIR `sroa,mem2reg` when repaired values are within `:promote_threshold` (default `true`)
+  - `:promote_threshold` — maximum repaired values promoted in MLIR before deferring to LLVM (default `64`)
+  - `:slot_attr` — unit discardable attribute used to verify MLIR promotion (default `"beaver.recovery_slot"`)
+  - `:rewriter` — optional `RewriterBase.t()` whose insertion point is cleared before running passes
+  """
+  @spec repair_dominance!(Operation.t(), [restore_path()], keyword()) :: dominance_repair_result()
+  def repair_dominance!(%Operation{} = func_op, restores, opts \\ []) when is_list(restores) and is_list(opts) do
+    promote? = Keyword.get(opts, :promote, true)
+    promote_threshold = Keyword.get(opts, :promote_threshold, 64)
+    slot_attr = Keyword.get(opts, :slot_attr, "beaver.recovery_slot") |> to_string()
+    effective_threshold = if promote?, do: promote_threshold, else: 0
+
+    encoded =
+      Enum.map(restores, fn {%Block{} = block, hot, cold} when is_list(hot) and is_list(cold) ->
+        {block.ref, Enum.map(hot, & &1.ref), Enum.map(cold, & &1.ref)}
+      end)
+
+    case CAPI.beaver_raw_safepoint_repair_dominance(func_op.ref, encoded, effective_threshold, slot_attr) do
+      {:ok, 0} ->
+        %{repaired_count: 0, unpromoted?: false}
+
+      {:ok, repaired_count} when promote? and repaired_count <= promote_threshold ->
+        if rw = opts[:rewriter], do: RewriterBase.clear_insertion_point(rw)
+        func_op |> Composer.append("sroa,mem2reg") |> Composer.run!(verifier: false)
+
+        if slot_attr != "" and
+             Enum.any?(Walker.find_ops(func_op, ["llvm.alloca"]), &(&1[slot_attr] != nil)) do
+          raise RuntimeError, "MLIR failed to promote a recovery slot"
+        end
+
+        %{repaired_count: repaired_count, unpromoted?: false}
+
+      {:ok, repaired_count} ->
+        %{repaired_count: repaired_count, unpromoted?: true}
+
+      {:error, reason} ->
+        raise RuntimeError, to_string(reason)
+    end
+  end
+
+  @doc """
+  Expands arbitrary resumable anchors (conditional cold-spill polls, resume-only anchors, or unconditional suspends)
+  into split hot/restore/resume CFG paths, wires entry dispatch, repairs non-dominating SSA uses via
+  `repair_dominance!/3`, and optionally erases unreachable blocks.
+
+  `points` is a list of `{state_id, op}` tuples or bare `op` handles (assigned 1-based IDs).
+
+  Options:
+  - `:on_restore` — `(map() -> {[Value.t()], [Value.t()]})` emitting cold restore values into `restore`
+    (default returns `{[], []}`). If `restore` has no terminator afterward, `cf.br ^resume` is appended.
+  - `:on_hot` — `(map() -> {:branch, Block.t()} | :erase | :handled)` handling the hot path at `op`
+    (default `{:branch, resume}`). `{:branch, target}` erases `op` and branches `block -> target`;
+    `:erase` erases `op` without adding a branch; `:handled` leaves `op` and `block` as modified.
+  - `:dispatch_op` — optional marker op in entry block to split into `start` and pass to `:on_dispatch`
+  - `:on_dispatch` — callback wiring entry dispatch given `%{start, targets, restores, rewriter}` plus
+    `:op` (when `:dispatch_op` is set) or `:dispatch_block` (when prepending a fresh entry dispatch block)
+  - `:state_arg` — optional entry argument index for default `cf.switch` dispatch when `:dispatch_op` is omitted
+  - `:rewriter` — optional `RewriterBase.t()` to reuse instead of allocating a temporary `IRRewriter`
+  - `:erase_unreachable` — erase unreachable blocks after dominance repair (default `true`)
+  - Plus `:promote`, `:promote_threshold`, `:slot_attr` forwarded to `repair_dominance!/3`.
+  """
+  @spec expand_resumable!(Operation.t(), [resumable_point()], keyword()) :: expand_result()
+  def expand_resumable!(%Operation{} = func_op, points, opts \\ []) when is_list(points) and is_list(opts) do
+    with_rewriter(func_op, opts[:rewriter], fn rw ->
+      normalized = normalize_resumable_points(points)
+      on_restore = Keyword.get(opts, :on_restore, fn _ -> {[], []} end)
+      on_hot = Keyword.get(opts, :on_hot, fn %{resume: resume} -> {:branch, resume} end)
+      dispatch_prep = prepare_resumable_dispatch!(func_op, rw, opts)
+      entry_block = func_op |> Operation.region() |> Region.first_block()
+      entry_args = Block.arguments(entry_block)
+
+      restores =
+        Map.new(normalized, fn {id, %Operation{} = op} ->
+          block = Operation.block(op)
+          region = Block.parent_region(block)
+          resume = split_block_after!(block, op)
+          restore = Region.append_block(region, [])
+
+          point_ctx = %{
+            id: id,
+            op: op,
+            block: block,
+            resume: resume,
+            restore: restore,
+            entry_block: entry_block,
+            entry_args: entry_args,
+            rewriter: rw
+          }
+
+          RewriterBase.set_insertion_point_to_end(rw, restore)
+          {hot_vals, cold_vals} = on_restore.(point_ctx)
+
+          if Block.terminator(restore) == nil do
+            RewriterBase.set_insertion_point_to_end(rw, restore)
+            RewriterBase.emit_op(rw, func_op, "cf.br", [{resume, []}])
+          end
+
+          RewriterBase.set_insertion_point_to_end(rw, block)
+
+          case on_hot.(point_ctx) do
+            {:branch, %Block{} = target} ->
+              RewriterBase.erase_op(rw, op)
+              RewriterBase.set_insertion_point_to_end(rw, block)
+              RewriterBase.emit_op(rw, func_op, "cf.br", [{target, []}])
+
+            :erase ->
+              RewriterBase.erase_op(rw, op)
+
+            :handled ->
+              :ok
+
+            other ->
+              raise ArgumentError, "invalid :on_hot return value: #{inspect(other)}"
+          end
+
+          {id, {restore, hot_vals, cold_vals}}
+        end)
+
+      wire_resumable_dispatch!(func_op, dispatch_prep, restores, rw, opts)
+      repair_opts = Keyword.put(opts, :rewriter, rw)
+
+      %{repaired_count: repaired_count, unpromoted?: unpromoted?} =
+        repair_dominance!(func_op, Map.values(restores), repair_opts)
+
+      if Keyword.get(opts, :erase_unreachable, true), do: Operation.erase_unreachable_blocks(func_op)
+      %{restores: restores, repaired_count: repaired_count, unpromoted?: unpromoted?}
+    end)
+  end
+
+  defp with_rewriter(_func_op, %RewriterBase{} = rw, fun), do: fun.(rw)
+  defp with_rewriter(func_op, nil, fun), do: IRRewriter.with_rewriter(MLIR.context(func_op), fun)
+
+  defp normalize_resumable_points(points) do
+    points
+    |> Enum.with_index(1)
+    |> Enum.map(fn
+      {{id, %Operation{} = op}, _idx} -> {id, op}
+      {%Operation{} = op, idx} -> {idx, op}
+      {other, _idx} -> raise ArgumentError, "invalid resumable point: #{inspect(other)}"
+    end)
+  end
+
+  defp split_block_after!(%Block{} = block, %Operation{} = op) do
+    continuation = Block.create()
+    Block.insert_after(block, continuation)
+    [_ | tail] = Enum.drop_while(Block.operations_list(block), &(not MLIR.equal?(&1, op)))
+
+    for moved <- tail do
+      Operation.remove_from_parent(moved)
+      Block.append(continuation, moved)
+    end
+
+    continuation
+  end
+
+  defp prepare_resumable_dispatch!(func_op, rw, opts) do
+    cond do
+      dispatch_op = opts[:dispatch_op] ->
+        {:dispatch_op, dispatch_op}
+
+      is_function(opts[:on_dispatch], 1) or not is_nil(opts[:state_arg]) ->
+        region = Operation.region(func_op)
+        start = Region.first_block(region)
+        orig_args = Block.arguments(start)
+        ctx = MLIR.context(func_op)
+        dispatch_block = Block.create()
+        Region.insert_before(region, start, dispatch_block)
+        new_args = Block.add_args!(dispatch_block, Enum.map(orig_args, &Value.type/1), ctx: ctx)
+
+        for {old_arg, new_arg} <- Enum.zip(orig_args, new_args),
+            do: RewriterBase.replace_all_uses_with(rw, old_arg, new_arg)
+
+        Block.clear_arguments(start)
+        {:prepended, dispatch_block, start}
+
+      true ->
+        :none
+    end
+  end
+
+  defp wire_resumable_dispatch!(func_op, dispatch_prep, restores, rw, opts) do
+    case_targets = for({id, {restore, _, _}} <- Enum.sort(restores), id != 0, do: {id, restore})
+
+    case dispatch_prep do
+      {:dispatch_op, dispatch_op} ->
+        start = split_block_after!(Operation.block(dispatch_op), dispatch_op)
+        targets = [{0, start} | case_targets]
+
+        case opts[:on_dispatch] do
+          on_dispatch when is_function(on_dispatch, 1) ->
+            on_dispatch.(%{op: dispatch_op, start: start, targets: targets, restores: restores, rewriter: rw})
+
+          nil ->
+            state_arg = normalize_optional_index!(Keyword.get(opts, :state_arg, 0), :state_arg)
+            dispatch_block = Operation.block(dispatch_op)
+            RewriterBase.erase_op(rw, dispatch_op)
+            emit_default_dispatch!(rw, func_op, dispatch_block, state_arg, start, case_targets)
+        end
+
+      {:prepended, dispatch_block, start} ->
+        targets = [{0, start} | case_targets]
+
+        case opts[:on_dispatch] do
+          on_dispatch when is_function(on_dispatch, 1) ->
+            on_dispatch.(%{
+              dispatch_block: dispatch_block,
+              start: start,
+              targets: targets,
+              restores: restores,
+              rewriter: rw
+            })
+
+          nil ->
+            state_arg = normalize_optional_index!(opts[:state_arg], :state_arg)
+            emit_default_dispatch!(rw, func_op, dispatch_block, state_arg, start, case_targets)
+        end
+
+      :none ->
+        :ok
+    end
+  end
+
+  defp emit_default_dispatch!(rw, func_op, dispatch_block, state_arg, start, case_targets) do
+    ctx = MLIR.context(func_op)
+
+    flag =
+      Enum.at(Block.arguments(dispatch_block), state_arg) ||
+        raise(ArgumentError, "invalid :state_arg #{state_arg} for dispatch block")
+
+    flag_type_str = Value.type(flag) |> MLIR.to_string()
+    RewriterBase.set_insertion_point_to_end(rw, dispatch_block)
+
+    if case_targets == [] do
+      RewriterBase.emit_op(rw, func_op, "cf.br", [{start, []}])
+    else
+      {values, blocks} = Enum.unzip(case_targets)
+      case_edges = Enum.map(blocks, &{&1, []})
+
+      case_values =
+        Attribute.get("dense<[#{Enum.join(values, ", ")}]> : vector<#{length(values)}x#{flag_type_str}>", ctx: ctx)
+
+      attrs = [
+        operandSegmentSizes: Attribute.dense_array([1, 0, 0], Native.I32, ctx: ctx),
+        case_operand_segments: Attribute.dense_array(List.duplicate(0, length(blocks)), Native.I32, ctx: ctx),
+        case_values: case_values
+      ]
+
+      RewriterBase.emit_op(rw, func_op, "cf.switch", [flag, {start, []} | case_edges] ++ attrs)
     end
   end
 

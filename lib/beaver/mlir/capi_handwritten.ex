@@ -7,6 +7,7 @@ defmodule Beaver.MLIR.CAPI.Handwritten do
         execution_worker execution_dirty execution_auto
         type_converter_add_conversion_map conversion_populate_structural
         type_converter_reply_callback type_converter_reply_types type_converter_reply_values optimization_remarks_attach
+        safepoint_repair_dominance
       )}, {2, ~w(
         analysis_invalidate analysis_mutation transform_prepare pdl_pattern_add
         callback_reply cuda_module_get_function cuda_memcpy_htod cuda_memcpy_dtoh
