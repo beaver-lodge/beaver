@@ -34,6 +34,7 @@ defmodule Beaver.MLIR.ExecutionEngine do
     enable_pic = Keyword.get(opts, :enable_pic, false)
     debug_info = Keyword.get(opts, :debug_info, false)
     module = if debug_info, do: Beaver.MLIR.Debug.attach_llvm_scopes!(module), else: module
+
     {jit, diagnostics} =
       StringRef.with_array(shared_lib_paths, fn shared_lib_paths_ptr ->
         mlirExecutionEngineCreateWithDiagnostics(

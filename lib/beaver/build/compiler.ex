@@ -85,7 +85,8 @@ defmodule Beaver.Build.Compiler do
     module =
       if opts[config.skip_lower_option],
         do: module,
-        else: config.patterns.lower!(module, Keyword.put_new(Keyword.take(opts, config.lower_options), :verify, verify?))
+        else:
+          config.patterns.lower!(module, Keyword.put_new(Keyword.take(opts, config.lower_options), :verify, verify?))
 
     module = run_passes!(config, module)
     if verify?, do: MLIR.verify!(module), else: module
@@ -426,7 +427,16 @@ defmodule Beaver.Build.Compiler do
   end
 
   defp lto_unit(key, path, size_bytes, cached?, metrics),
-    do: %{id: "lto", key: key, path: path, object: <<>>, size_bytes: size_bytes, cached?: cached?, metrics: metrics, metadata: %{}}
+    do: %{
+      id: "lto",
+      key: key,
+      path: path,
+      object: <<>>,
+      size_bytes: size_bytes,
+      cached?: cached?,
+      metrics: metrics,
+      metadata: %{}
+    }
 
   defp write_lto_parts!(dir, manifest, lto_key, objects) do
     File.mkdir_p!(dir)
@@ -525,7 +535,11 @@ defmodule Beaver.Build.Compiler do
     [
       cache_dir: cache,
       lower:
-        Keyword.get(opts, :lower, &lower_guest!(config, &1, Keyword.get(opts, :import_runtime, true), verifier, dissolve)),
+        Keyword.get(
+          opts,
+          :lower,
+          &lower_guest!(config, &1, Keyword.get(opts, :import_runtime, true), verifier, dissolve)
+        ),
       passes: Keyword.get(opts, :passes, config.passes),
       pass_opts: [verifier: verifier],
       opt_level: level(config, opts),

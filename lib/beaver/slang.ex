@@ -715,12 +715,7 @@ defmodule Beaver.Slang do
             region do
               block _dialect() do
                 for creator <- creators do
-                  local_opts = [ctx: Beaver.Env.context(), ip: Beaver.Env.block()]
-
-                  case creator do
-                    {:table_op, m, spec} -> run_table_op(m, spec, local_opts)
-                    {_type, m, f} -> apply(m, f, [local_opts])
-                  end
+                  run_dialect_creator(creator, ctx: Beaver.Env.context(), ip: Beaver.Env.block())
                 end
               end
             end
@@ -729,6 +724,9 @@ defmodule Beaver.Slang do
       end
     end)
   end
+
+  defp run_dialect_creator({:table_op, m, spec}, local_opts), do: run_table_op(m, spec, local_opts)
+  defp run_dialect_creator({_type, m, f}, local_opts), do: apply(m, f, [local_opts])
 
   @doc false
   def run_table_op(mod, {name, op_specs, res_specs, attr_specs, creator_opts}, opts) do
@@ -895,10 +893,18 @@ defmodule Beaver.Slang do
     merged_opts = merge_table_op_opts(shared_opts, op_opts)
 
     if is_nil(merged_opts[:regions]) and is_list(operands) and is_list(results) and is_list(attributes || []) do
-      with {:ok, op_specs, op_names} <- compile_table_items(operands, merged_opts[:operand_names], "operands", local_elements),
-           {:ok, res_specs, res_names} <- compile_table_items(results, merged_opts[:result_names], "result", local_elements),
+      with {:ok, op_specs, op_names} <-
+             compile_table_items(operands, merged_opts[:operand_names], "operands", local_elements),
+           {:ok, res_specs, res_names} <-
+             compile_table_items(results, merged_opts[:result_names], "result", local_elements),
            {:ok, attr_specs, attr_names} <- compile_table_attrs(attributes || [], local_elements) do
-        emit_table_op_ast(op_name, op_specs, res_specs, attr_specs, op_names, res_names, attr_names, merged_opts, source)
+        emit_table_op_ast(
+          op_name,
+          {op_specs, res_specs, attr_specs},
+          {op_names, res_names, attr_names},
+          merged_opts,
+          source
+        )
       else
         :fallback -> expand_table_op!(entry, shared_opts)
       end
@@ -907,7 +913,13 @@ defmodule Beaver.Slang do
     end
   end
 
-  defp emit_table_op_ast(op_name, op_specs, res_specs, attr_specs, op_names, res_names, attr_names, merged_opts, source) do
+  defp emit_table_op_ast(
+         op_name,
+         {op_specs, res_specs, attr_specs},
+         {op_names, res_names, attr_names},
+         merged_opts,
+         source
+       ) do
     name = Atom.to_string(op_name)
     {op_names, res_names, attr_names, region_names} = uniquify_declaration_names(op_names, res_names, attr_names, [])
 

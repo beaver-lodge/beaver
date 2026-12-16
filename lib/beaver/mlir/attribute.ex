@@ -112,6 +112,7 @@ defmodule Beaver.MLIR.Attribute do
   def dense_elements(elements, {t, width}, opts) when is_binary(elements) and t in [:i, :f] and is_integer(width) do
     Deferred.from_opts(opts, fn ctx ->
       et = apply(Type, t, [width, [ctx: ctx]])
+
       StringRef.with_ref(elements, fn str ->
         Type.ranked_tensor!([byte_size(elements)], et)
         |> mlirDenseElementsAttrRawBufferGet(StringRef.length(str), StringRef.data(str) |> Native.Array.as_opaque())

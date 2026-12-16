@@ -115,32 +115,37 @@ defmodule Beaver.MLIR.Safepoint do
     promote_threshold = Keyword.get(opts, :promote_threshold, 64)
     slot_attr = Keyword.get(opts, :slot_attr, "beaver.recovery_slot") |> to_string()
     effective_threshold = if promote?, do: promote_threshold, else: 0
+    encoded = Enum.map(restores, &encode_restore_path/1)
 
-    encoded =
-      Enum.map(restores, fn {%Block{} = block, hot, cold} when is_list(hot) and is_list(cold) ->
-        {block.ref, Enum.map(hot, & &1.ref), Enum.map(cold, & &1.ref)}
-      end)
+    CAPI.beaver_raw_safepoint_repair_dominance(func_op.ref, encoded, effective_threshold, slot_attr)
+    |> finalize_dominance_repair!(func_op, promote?, promote_threshold, slot_attr, opts)
+  end
 
-    case CAPI.beaver_raw_safepoint_repair_dominance(func_op.ref, encoded, effective_threshold, slot_attr) do
-      {:ok, 0} ->
-        %{repaired_count: 0, unpromoted?: false}
+  defp encode_restore_path({%Block{} = block, hot, cold}) when is_list(hot) and is_list(cold),
+    do: {block.ref, Enum.map(hot, & &1.ref), Enum.map(cold, & &1.ref)}
 
-      {:ok, repaired_count} when promote? and repaired_count <= promote_threshold ->
-        if rw = opts[:rewriter], do: RewriterBase.clear_insertion_point(rw)
-        func_op |> Composer.append("sroa,mem2reg") |> Composer.run!(verifier: false)
+  defp finalize_dominance_repair!({:ok, 0}, _func_op, _promote?, _threshold, _slot_attr, _opts),
+    do: %{repaired_count: 0, unpromoted?: false}
 
-        if slot_attr != "" and
-             Enum.any?(Walker.find_ops(func_op, ["llvm.alloca"]), &(&1[slot_attr] != nil)) do
-          raise RuntimeError, "MLIR failed to promote a recovery slot"
-        end
+  defp finalize_dominance_repair!({:ok, repaired_count}, func_op, true, threshold, slot_attr, opts)
+       when repaired_count <= threshold do
+    promote_recovery_slots!(func_op, slot_attr, opts)
+    %{repaired_count: repaired_count, unpromoted?: false}
+  end
 
-        %{repaired_count: repaired_count, unpromoted?: false}
+  defp finalize_dominance_repair!({:ok, repaired_count}, _func_op, _promote?, _threshold, _slot_attr, _opts),
+    do: %{repaired_count: repaired_count, unpromoted?: true}
 
-      {:ok, repaired_count} ->
-        %{repaired_count: repaired_count, unpromoted?: true}
+  defp finalize_dominance_repair!({:error, reason}, _func_op, _promote?, _threshold, _slot_attr, _opts),
+    do: raise(RuntimeError, to_string(reason))
 
-      {:error, reason} ->
-        raise RuntimeError, to_string(reason)
+  defp promote_recovery_slots!(func_op, slot_attr, opts) do
+    if rw = opts[:rewriter], do: RewriterBase.clear_insertion_point(rw)
+    func_op |> Composer.append("sroa,mem2reg") |> Composer.run!(verifier: false)
+
+    if slot_attr != "" and
+         Enum.any?(Walker.find_ops(func_op, ["llvm.alloca"]), &(&1[slot_attr] != nil)) do
+      raise RuntimeError, "MLIR failed to promote a recovery slot"
     end
   end
 
@@ -169,58 +174,16 @@ defmodule Beaver.MLIR.Safepoint do
   def expand_resumable!(%Operation{} = func_op, points, opts \\ []) when is_list(points) and is_list(opts) do
     with_rewriter(func_op, opts[:rewriter], fn rw ->
       normalized = normalize_resumable_points(points)
-      on_restore = Keyword.get(opts, :on_restore, fn _ -> {[], []} end)
-      on_hot = Keyword.get(opts, :on_hot, fn %{resume: resume} -> {:branch, resume} end)
+
+      callbacks = %{
+        on_restore: Keyword.get(opts, :on_restore, fn _ -> {[], []} end),
+        on_hot: Keyword.get(opts, :on_hot, fn %{resume: resume} -> {:branch, resume} end)
+      }
+
       dispatch_prep = prepare_resumable_dispatch!(func_op, rw, opts)
       entry_block = func_op |> Operation.region() |> Region.first_block()
-      entry_args = Block.arguments(entry_block)
-
-      restores =
-        Map.new(normalized, fn {id, %Operation{} = op} ->
-          block = Operation.block(op)
-          region = Block.parent_region(block)
-          resume = split_block_after!(block, op)
-          restore = Region.append_block(region, [])
-
-          point_ctx = %{
-            id: id,
-            op: op,
-            block: block,
-            resume: resume,
-            restore: restore,
-            entry_block: entry_block,
-            entry_args: entry_args,
-            rewriter: rw
-          }
-
-          RewriterBase.set_insertion_point_to_end(rw, restore)
-          {hot_vals, cold_vals} = on_restore.(point_ctx)
-
-          if Block.terminator(restore) == nil do
-            RewriterBase.set_insertion_point_to_end(rw, restore)
-            RewriterBase.emit_op(rw, func_op, "cf.br", [{resume, []}])
-          end
-
-          RewriterBase.set_insertion_point_to_end(rw, block)
-
-          case on_hot.(point_ctx) do
-            {:branch, %Block{} = target} ->
-              RewriterBase.erase_op(rw, op)
-              RewriterBase.set_insertion_point_to_end(rw, block)
-              RewriterBase.emit_op(rw, func_op, "cf.br", [{target, []}])
-
-            :erase ->
-              RewriterBase.erase_op(rw, op)
-
-            :handled ->
-              :ok
-
-            other ->
-              raise ArgumentError, "invalid :on_hot return value: #{inspect(other)}"
-          end
-
-          {id, {restore, hot_vals, cold_vals}}
-        end)
+      entry_info = %{entry_block: entry_block, entry_args: Block.arguments(entry_block)}
+      restores = Map.new(normalized, &expand_resumable_point!(func_op, &1, entry_info, callbacks, rw))
 
       wire_resumable_dispatch!(func_op, dispatch_prep, restores, rw, opts)
       repair_opts = Keyword.put(opts, :rewriter, rw)
@@ -232,6 +195,49 @@ defmodule Beaver.MLIR.Safepoint do
       %{restores: restores, repaired_count: repaired_count, unpromoted?: unpromoted?}
     end)
   end
+
+  defp expand_resumable_point!(func_op, {id, %Operation{} = op}, entry_info, callbacks, rw) do
+    block = Operation.block(op)
+    region = Block.parent_region(block)
+    resume = split_block_after!(block, op)
+    restore = Region.append_block(region, [])
+
+    point_ctx =
+      Map.merge(entry_info, %{
+        id: id,
+        op: op,
+        block: block,
+        resume: resume,
+        restore: restore,
+        rewriter: rw
+      })
+
+    RewriterBase.set_insertion_point_to_end(rw, restore)
+    {hot_vals, cold_vals} = callbacks.on_restore.(point_ctx)
+    ensure_restore_branch!(rw, func_op, restore, resume)
+    RewriterBase.set_insertion_point_to_end(rw, block)
+    finalize_hot_path!(callbacks.on_hot.(point_ctx), rw, func_op, block, op)
+    {id, {restore, hot_vals, cold_vals}}
+  end
+
+  defp ensure_restore_branch!(rw, func_op, restore, resume) do
+    if Block.terminator(restore) == nil do
+      RewriterBase.set_insertion_point_to_end(rw, restore)
+      RewriterBase.emit_op(rw, func_op, "cf.br", [{resume, []}])
+    end
+  end
+
+  defp finalize_hot_path!({:branch, %Block{} = target}, rw, func_op, block, op) do
+    RewriterBase.erase_op(rw, op)
+    RewriterBase.set_insertion_point_to_end(rw, block)
+    RewriterBase.emit_op(rw, func_op, "cf.br", [{target, []}])
+  end
+
+  defp finalize_hot_path!(:erase, rw, _func_op, _block, op), do: RewriterBase.erase_op(rw, op)
+  defp finalize_hot_path!(:handled, _rw, _func_op, _block, _op), do: :ok
+
+  defp finalize_hot_path!(other, _rw, _func_op, _block, _op),
+    do: raise(ArgumentError, "invalid :on_hot return value: #{inspect(other)}")
 
   defp with_rewriter(_func_op, %RewriterBase{} = rw, fun), do: fun.(rw)
   defp with_rewriter(func_op, nil, fun), do: IRRewriter.with_rewriter(MLIR.context(func_op), fun)

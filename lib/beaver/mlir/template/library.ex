@@ -38,16 +38,17 @@ defmodule Beaver.MLIR.Template.Library do
       def ensure_declarations!(module) do
         symbols = Enum.filter(Beaver.MLIR.SymbolTable.referenced_symbols(module), unquote(signatures))
 
-        Enum.reduce_while(unquote(Keyword.keys(libraries)), symbols, fn kind, pending ->
-          missing = Beaver.MLIR.SymbolTable.missing_symbols(module, pending)
+        _ =
+          Enum.reduce_while(unquote(Keyword.keys(libraries)), symbols, fn kind, pending ->
+            missing = Beaver.MLIR.SymbolTable.missing_symbols(module, pending)
 
-          if missing == [] do
-            {:halt, []}
-          else
-            unquote(__MODULE__).declare!(library(kind), module, symbols: missing, visibility: :private)
-            {:cont, missing}
-          end
-        end)
+            if missing == [] do
+              {:halt, []}
+            else
+              unquote(__MODULE__).declare!(library(kind), module, symbols: missing, visibility: :private)
+              {:cont, missing}
+            end
+          end)
 
         module
       end
