@@ -1,3 +1,0 @@
-mlir==22.0.0.2025121201+cuda.e760d061; sys_platform == "linux" and platform_machine == "x86_64"
-mlir==22.0.0.2025121201+e760d061; sys_platform != "linux" or platform_machine != "x86_64"
---find-links https://github.com/jackalcooper/mlir-wheels/releases/expanded_assets/latest

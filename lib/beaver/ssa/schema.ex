@@ -5,19 +5,20 @@ defmodule Beaver.SSA.Schema do
   are preserved. Language policy, including effects, unwind and safepoints, remains with the caller.
   """
   defmacro __using__(opts) do
-    quote bind_quoted: [opts: opts] do
+    quote bind_quoted: [opts: opts, schema_mod: __MODULE__] do
       @graph_schema Map.new(opts)
+      @schema_mod schema_mod
       def schema, do: @graph_schema
 
       for {tag, roles} <- Keyword.fetch!(opts, :exits) do
         def exit_values(%{unquote(tag) => node}, role) do
           paths = Keyword.get(unquote(Macro.escape(roles)), role, [])
-          Enum.flat_map(paths, &Beaver.SSA.Schema.read(node, &1))
+          Enum.flat_map(paths, &@schema_mod.read(node, &1))
         end
 
         def map_exit_role(%{unquote(tag) => node} = exit, role, fun) do
           paths = Keyword.get(unquote(Macro.escape(roles)), role, [])
-          Map.put(exit, unquote(tag), Enum.reduce(paths, node, &Beaver.SSA.Schema.update(&2, &1, fun)))
+          Map.put(exit, unquote(tag), Enum.reduce(paths, node, &@schema_mod.update(&2, &1, fun)))
         end
       end
 
@@ -52,15 +53,15 @@ defmodule Beaver.SSA.Schema do
         def unquote(:"block_#{role}")(node) do
           exit = node[@graph_schema.block[:exit]]
           tail = if unquote(role) == :uses, do: exit_uses(exit), else: exit_values(exit, :defs)
-          Beaver.SSA.Schema.values(node, unquote(Macro.escape(paths))) ++ tail
+          @schema_mod.values(node, unquote(Macro.escape(paths))) ++ tail
         end
       end
 
-      def map_instruction_values(node, fun), do: Beaver.SSA.Schema.map_values(node, @instruction_paths, fun)
+      def map_instruction_values(node, fun), do: @schema_mod.map_values(node, @instruction_paths, fun)
 
       def map_block_values(node, fun) do
         node
-        |> Beaver.SSA.Schema.map_values(@value_paths, fun)
+        |> @schema_mod.map_values(@value_paths, fun)
         |> Map.update!(@graph_schema.block[:exit], &map_exit_values(&1, fun))
       end
     end

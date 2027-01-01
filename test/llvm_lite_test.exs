@@ -29,7 +29,12 @@ defmodule Beaver.LLVM.LiteTest do
   end
 
   defp discover_host_libllvms do
-    priv_lib = Path.join([:beaver |> :code.priv_dir() |> List.to_string(), "lib", "libLLVM.so"])
+    priv_lib =
+      case :code.priv_dir(:beaver) do
+        dir when is_list(dir) -> Path.join([List.to_string(dir), "lib", "libLLVM.so"])
+        _ -> nil
+      end
+
     syspath = System.get_env("LLVM_SYSPATH")
 
     candidates = [
@@ -75,6 +80,7 @@ defmodule Beaver.LLVM.LiteTest do
     assert String.trim(run_out) == "42"
   end
 
+  @tag :llvm_lite
   test "verifies valid and invalid LLVM IR and compiles object and assembly" do
     {:ok, worker} = Lite.start_link()
     on_exit(fn -> if Process.alive?(worker), do: Lite.stop(worker) end)
@@ -120,6 +126,7 @@ defmodule Beaver.LLVM.LiteTest do
     end
   end
 
+  @tag :llvm_lite
   test "single beaver-llvm-lite binary compiles and links across every detected host libLLVM version" do
     libs = discover_host_libllvms()
     assert libs != [], "expected at least one libLLVM (18..24) on host"
@@ -141,6 +148,7 @@ defmodule Beaver.LLVM.LiteTest do
     end
   end
 
+  @tag :llvm_lite
   test "compiles a parallel batch of modules and links them into a runnable binary" do
     {:ok, worker} = Lite.start_link()
     on_exit(fn -> if Process.alive?(worker), do: Lite.stop(worker) end)

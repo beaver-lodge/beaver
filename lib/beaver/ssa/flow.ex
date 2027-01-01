@@ -1,5 +1,6 @@
 defmodule Beaver.SSA.Flow do
   @moduledoc "Forward facts, liveness and interference-based register layouts over an SSA schema."
+  alias Beaver.SSA.Scalar
   defp ag(a, i), do: :array.get(i, a)
   defp as(a, i, v), do: :array.set(i, v, a)
   defp an(n, d), do: :array.new(n, default: d)
@@ -34,7 +35,7 @@ defmodule Beaver.SSA.Flow do
     exit = fields.block[:exit]
     unwind = fields.block[:unwind]
     p2 = fn d, l, {x, q} -> {x, as(l, d, true), q} end
-    uf = fn f, c, k, v, w -> then(Beaver.SSA.Scalar.join(ag(f, k), v, w), &{as(f, k, &1), c or &1 != ag(f, k)}) end
+    uf = fn f, c, k, v, w -> then(Scalar.join(ag(f, k), v, w), &{as(f, k, &1), c or &1 != ag(f, k)}) end
     fi = fn i, s -> Enum.zip_reduce(i[ko], infer.(i, elem(s, 0)), s, fn v, l, {x, d} -> uf.(x, d, v, l, false) end) end
     pp = fn d, a, {f, _} = s, w -> Enum.zip_reduce(kp.(d), a, s, fn p, v, {x, q} -> uf.(x, q, p, ag(f, v), w) end) end
     pe = fn %{^target => d, ^ka => a}, {f, l, c}, i -> p2.(d, l, pp.(d, a, {f, c or !ag(l, d)}, d <= i)) end

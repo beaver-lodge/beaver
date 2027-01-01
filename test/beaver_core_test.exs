@@ -114,6 +114,7 @@ defmodule Beaver.CoreTest do
 
   @tag :unix
   @tag :moon
+  @tag :llvm_lite
   test "end-to-end zero-MLIR pipeline: Elixir >>> DSL -> BVIR1 -> MoonBit beaver-core -> llvm-lite -> native execution" do
     {:ok, core} = Core.start_link()
     {:ok, llvm} = Lite.start_link()
@@ -174,6 +175,7 @@ defmodule Beaver.CoreTest do
 
   @tag :unix
   @tag :moon
+  @tag :llvm_lite
   test "100-function SSA module cold-compiles through beaver-core -> beaver-llvm-lite cleanly" do
     {:ok, core} = Core.start_link()
     {:ok, llvm} = Lite.start_link()

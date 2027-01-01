@@ -1,96 +1,66 @@
-# Beaver 🦫
+# Beaver 2.0
 
-[![Package](https://img.shields.io/badge/-Package-important)](https://hex.pm/packages/beaver) [![Documentation](https://img.shields.io/badge/-Documentation-blueviolet)](https://hexdocs.pm/beaver)
-[![Check Upstream](https://github.com/beaver-lodge/beaver/actions/workflows/upstream.yml/badge.svg)](https://github.com/beaver-lodge/beaver/actions/workflows/upstream.yml)
-[![Run in Livebook](https://livebook.dev/badge/v1/black.svg)](https://livebook.dev/run?url=https%3A%2F%2Fhexdocs.pm%2Fbeaver%2Fyour-first-beaver-compiler.livemd)
+[![Elixir CI](https://github.com/beaver-lodge/beaver/actions/workflows/elixir.yml/badge.svg)](https://github.com/beaver-lodge/beaver/actions/workflows/elixir.yml)
+[![Beaver 2.0 Core](https://github.com/beaver-lodge/beaver/actions/workflows/beaver-core.yml/badge.svg)](https://github.com/beaver-lodge/beaver/actions/workflows/beaver-core.yml)
 
-Beaver is an MLIR toolkit for Elixir. It combines an SSA-oriented DSL with
-bindings to MLIR so you can build, transform, and execute IR from the BEAM.
-It supplies compiler building blocks, not a complete Elixir compiler or an
-application runtime.
+**Beaver 2.0** is a layered, zero-MLIR-by-default compiler toolkit for Elixir/OTP ([RFC 0001](rfc/0001-beaver-2-0-layered-architecture-and-refactor.md)):
 
-- Construct and inspect IR with Elixir macros and collection APIs.
-- Define passes, rewrite patterns, and dynamic dialects; compose lowering pipelines.
-- Use MLIR execution engines and the Triton/CUDA APIs for native and GPU work.
+- **L1 (`core/`, MoonBit + [`MoonLLVM`](https://github.com/moonbitlang/MoonLLVM))**: Zero-LLVM, zero-MLIR, zero-CMake Arena IR, SSA/CFG/Dominators/Liveness/Safepoints, FNV-1a ABI codegen, `BVIR1` binary codec, typed `.ll` lowering, native worker, and Browser WASM/JS IR Studio (`core/web/`).
+- **L2a (`backends/llvm-lite/`, C11)**: Zero-header `dlopen(libLLVM 18..24)` dynamic backend with LPT parallel PIC `.o` emission and `SIGKILL`-isolated worker.
+- **L2b (`backends/mlir/`, optional `:beaver_mlir`)**: Opt-in MLIR Transform / Triton / CUDA GPU schedule package with zero `Kinda` / `callback_bridge` dependency.
+- **L3 (`lib/beaver/`, Elixir/OTP)**: Zero-pointer DSL (`use Beaver`), supervised worker isolation (`Beaver.Build.Worker`), `ArtifactCache`, and distributed OTP autotuning (`Beaver.Autotuner`).
 
-## Installation
+> Upgrading from `0.4.x`? Legacy fine-grained MLIR C-API wrappers remain on the `release/0.4-lts` maintenance branch. See [guides/beaver-2-0-migration.md](guides/beaver-2-0-migration.md).
 
-Requires Elixir 1.18 or later. Add Beaver to your project's `mix.exs`:
+## Quick Start
 
-```elixir
-def deps do
-  [
-    {:beaver, "~> 0.4.0"}
-  ]
-end
+### 1. Zero-LLVM Elixir Core (`mix test`)
+
+```bash
+mix deps.get
+mix test
 ```
 
-Run `mix deps.get`, and add `import_deps: [:beaver]` to the keyword list in
-`.formatter.exs` to enable formatting for Beaver's DSL.
+### 2. Zero-LLVM MoonBit L1 Core & Browser IR Studio
 
-If a native build is needed, use the LLVM/MLIR revision pinned in
-`native-deps.json`, or a newer revision with the same APIs. Toolchain installation,
-Triton builds, and contributor setup are covered in the
-[contributing guide](CONTRIBUTING.md#development).
+```bash
+cd core
+moon update
+moon test --target native -d
+moon test --target wasm-gc -d
+moon build --target native --release cmd/beaver_core
+moon build --target js --release wasm_api
+# Launch Browser Studio: python3 -m http.server 8080  (open http://localhost:8080/web/)
+```
 
-## Build and verify IR
+### 3. End-to-End CPU Compilation (Elixir DSL → MoonBit → `llvm-lite` → `.o`)
 
-Save this complete example as `example.exs` in your project and run
-`mix run example.exs`. It prints a verified MLIR module containing an `i32`
-constant; it does not compile or execute a function.
-
-<!-- beaver:test:quickstart -->
 ```elixir
 use Beaver
-alias Beaver.MLIR.Dialect.Arith
 
-ctx = MLIR.Context.create()
-
-try do
-  ir =
-    mlir ctx: ctx do
-      module do
-        Arith.constant(value: ~a{42 : i32}) >>> ~t{i32}
-      end
+mod =
+  bvir_module "my_kernel" do
+    bvir_fn "affine", [x: :i64], :i64 do
+      c10 = const_int(10) >>> :i64
+      c20 = const_int(20) >>> :i64
+      c30 = add(c10, c20) >>> :i64
+      res = add(x, c30) >>> :i64
+      ret(res)
     end
-
-  try do
-    ir |> MLIR.verify!() |> MLIR.to_string() |> IO.puts()
-  after
-    MLIR.Module.destroy(ir)
   end
-after
-  MLIR.Context.destroy(ctx)
-end
+
+{:ok, core} = Core.start_link()
+{:ok, llvm} = Lite.start_link()
+{:ok, obj_bytes, metrics} = Core.compile_to_object(core, llvm, mod, opt_level: 2)
 ```
 
-The `>>>` operator declares an operation's result types. The enclosing `mlir`
-and `module` macros supply its context and insertion point. Builders without
-`ctx:` return explicit `Beaver.Deferred` values; there is no process-global
-MLIR context. See [context ownership](guides/architecture.md#context-ownership).
+### 4. Optional `:beaver_mlir` GPU/Transform Backend
 
-## Guides
+```bash
+cd backends/mlir
+mix test --warnings-as-errors
+```
 
-- **Start here:** [Your first compiler](guides/your-first-beaver-compiler.livemd)
-  walks through IR construction, lowering, and JIT execution.
-- **Build IR:** [Blocks and control flow](guides/blocks.md),
-  [dynamic dialects with Slang](guides/slang.md).
-- **Transform IR:** [Passes and patterns](guides/passes-and-patterns.md),
-  [native rewrite callbacks](guides/native-rewrite-patterns.md),
-  [dialect conversion](guides/dialect-conversion.md).
-- **Execute and inspect:** [Direct compilation](guides/incremental-compilation-runtime.md),
-  [Transform execution](guides/transform-autotuning.md),
-  [action tracing](guides/action-tracing.md),
-  [conversion profiling](guides/conversion-profiling.md).
-- **Understand the implementation:** [Architecture](guides/architecture.md),
-  [core API migration](guides/core-api-migration.md),
-  [API reference](https://hexdocs.pm/beaver).
+## License
 
-## Related projects
-
-[Kinda](https://github.com/beaver-lodge/kinda) supplies the Zig/Elixir binding framework used by Beaver. [Sluice](https://github.com/batata-lang/sluice) builds a Batata compiler provider on Beaver. The [Batata Compiler organization](https://github.com/batata-lang) groups frontend, compiler, ABI and runtime work; Beaver remains a general MLIR toolkit.
-
-## Contributing
-
-See [CONTRIBUTING.md](CONTRIBUTING.md) for development, testing, and release
-instructions. Documentation examples are tested alongside the code.
+Apache-2.0 / MIT.

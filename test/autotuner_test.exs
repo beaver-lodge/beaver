@@ -109,6 +109,7 @@ defmodule Beaver.AutotunerTest do
 
   @tag :unix
   @tag :moon
+  @tag :llvm_lite
   test "autotunes a real zero-MLIR DSL module across LLVM-Lite optimization levels with caching" do
     cache_dir = Path.join(System.tmp_dir!(), "beaver_llvm_tune_#{System.unique_integer([:positive])}")
     on_exit(fn -> File.rm_rf(cache_dir) end)

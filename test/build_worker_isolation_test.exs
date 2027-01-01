@@ -27,6 +27,7 @@ defmodule Beaver.Build.WorkerIsolationTest do
     assert :ok = Lite.ping(worker)
   end
 
+  @tag :llvm_lite
   test "survives 10 consecutive native crashes and SIGKILL timeouts and succeeds on the 11th job" do
     {:ok, worker} = Lite.start_link(allow_fault_injection: true)
     on_exit(fn -> if Process.alive?(worker), do: Lite.stop(worker) end)

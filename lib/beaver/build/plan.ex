@@ -1,5 +1,6 @@
 defmodule Beaver.Build.Plan do
   @moduledoc "Immutable stages in dependency order; callbacks receive named dependencies and execution records timings."
+  alias Beaver.Build.ArtifactCache
   defstruct stages: []
   def new, do: %__MODULE__{}
 
@@ -19,7 +20,7 @@ defmodule Beaver.Build.Plan do
     result = run!(plan)
     elapsed = (System.monotonic_time(:nanosecond) - start) / 1.0e6
     report = Map.merge(Map.fetch!(result.results, stage), %{"elapsed_ms" => elapsed, "stages_ms" => result.timings})
-    Beaver.Build.ArtifactCache.write_atomic!(path, JSON.encode!(report))
+    ArtifactCache.write_atomic!(path, JSON.encode!(report))
     report
   end
 
