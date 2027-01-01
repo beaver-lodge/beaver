@@ -263,6 +263,111 @@ defmodule NativePatternTest do
     MLIR.verify!(ir)
   end
 
+  test "Program :replace_op rewrites ops with 0 callbacks", %{ctx: ctx} do
+    alias Beaver.MLIR.Context
+    alias Beaver.MLIR.Conversion.Plan
+    alias Beaver.Pattern.Native.Program
+
+    Context.allow_unregistered_dialects(ctx)
+
+    swap_sub =
+      Program.new("custom.rsub",
+        operands: 2,
+        results: 1,
+        rewrite: {:replace_op, "arith.subi", operands: [1, 0], copy_attributes: [:tag], attributes: [rewritten: "true"]}
+      )
+
+    func_convert =
+      Program.new("custom.func",
+        rewrite:
+          {:replace_op, "func.func",
+           operands: [], result_types: [], copy_attributes: [:sym_name], regions: :move, convert_function_type: true}
+      )
+
+    ret_convert = Program.new("custom.return", rewrite: {:replace_op, "func.return", result_types: []})
+
+    plan =
+      Plan.new(mode: :full)
+      |> Plan.add_legal_dialects(~w(builtin func arith))
+      |> Plan.add_illegal_dialect("custom")
+      |> Plan.add_conversion_map(["i32"], "i64", recursive: true)
+      |> Plan.add_structural_type_conversions([:func])
+      |> Plan.add_pattern(swap_sub, version: "1.0")
+      |> Plan.add_pattern(func_convert, version: "1.0")
+      |> Plan.add_pattern(ret_convert, version: "1.0")
+
+    ir =
+      "module {\n  \"custom.func\"() ({\n  ^bb0(%arg0: i32, %arg1: i32):\n    %0 = \"custom.rsub\"(%arg0, %arg1) {tag = \"keep_me\"} : (i32, i32) -> i32\n    \"custom.return\"(%0) : (i32) -> ()\n  }) {sym_name = \"compute\", function_type = (i32, i32) -> i32} : () -> ()\n}\n"
+
+    Beaver.MLIR.Module.with_module(ir, [ctx: ctx], fn module ->
+      assert {{:ok, ^module, []}, receipt} = Plan.profile(plan, module)
+      assert receipt["beam"]["callback_count"] == 0
+      assert MLIR.verify!(module)
+      ir_text = MLIR.to_string(module)
+      assert ir_text =~ "func.func @compute(%arg0: i64, %arg1: i64) -> i64"
+      assert ir_text =~ "arith.subi %arg1, %arg0"
+      assert ir_text =~ ~s(tag = "keep_me") and ir_text =~ "rewritten = true"
+      refute ir_text =~ "custom."
+    end)
+  end
+
+  test "Program copy_attributes {:except, _}, {:symbol_ref, _}, and convert_function_type: :infer run with 0 BEAM callbacks",
+       %{ctx: ctx} do
+    alias Beaver.MLIR.{Context, Module}
+    alias Beaver.MLIR.Conversion.Plan
+    alias Beaver.Pattern.Native.Program
+
+    Context.allow_unregistered_dialects(ctx)
+
+    fn_prog =
+      Program.new("guest.func",
+        rewrite:
+          {:replace_op, "func.func",
+           operands: [],
+           result_types: [],
+           copy_attributes: {:except, [:guest_meta]},
+           regions: :move,
+           convert_function_type: :infer}
+      )
+
+    call_prog =
+      Program.new("guest.call",
+        rewrite:
+          {:replace_op, "func.call",
+           copy_attributes: {:except, [:target_sym, :drop_tag]}, attributes: [callee: {:symbol_ref, :target_sym}]}
+      )
+
+    ret_prog = Program.new("guest.return", rewrite: {:replace_op, "func.return", result_types: []})
+
+    plan =
+      Plan.new(mode: :full)
+      |> Plan.add_legal_dialects(["builtin", "func", "arith"])
+      |> Plan.add_illegal_dialects(["guest"])
+      |> Plan.add_conversion_map(["i32"], "i64", recursive: true)
+      |> Plan.add_structural_type_conversions([:func])
+      |> Plan.add_pattern(fn_prog, version: "1.0")
+      |> Plan.add_pattern(call_prog, version: "1.0")
+      |> Plan.add_pattern(ret_prog, version: "1.0")
+
+    ir =
+      "module {\n  func.func private @helper(i64) -> i64\n  \"guest.func\"() ({\n  ^bb0(%x: i32):\n    %y = \"guest.call\"(%x) {target_sym = \"helper\", drop_tag = 99 : i64, keep_note = \"preserved\"} : (i32) -> i32\n    \"guest.return\"(%y) : (i32) -> ()\n  }) {sym_name = \"entry\", guest_meta = \"stripped\"} : () -> ()\n}\n"
+
+    Module.with_module(ctx, ir, fn mod ->
+      assert {{:ok, ^mod, []}, receipt} = Plan.profile(plan, mod)
+      assert receipt["beam"]["callback_count"] == 0
+      assert {:ok, ^mod, []} = Plan.finish(plan, mod)
+      assert MLIR.verify!(mod)
+      rendered = MLIR.to_string(mod)
+
+      assert rendered =~ "func.func @entry(%arg0: i64) -> i64"
+      assert rendered =~ "call @helper(%arg0)"
+      assert rendered =~ ~s(keep_note = "preserved")
+      refute rendered =~ "guest_meta"
+      refute rendered =~ "drop_tag"
+      refute rendered =~ "target_sym"
+    end)
+  end
+
   defp assert_constant(ir, expected) do
     assert Enum.any?(function_operations(ir), fn operation ->
              if MLIR.Operation.name(operation) == Arith.constant() do

@@ -176,4 +176,72 @@ defmodule PDLTest do
       PDL.Source.pattern("bad", "pair", 1, bad, [], [:a])
     end
   end
+
+  test "PDL patterns compile to PDLInterp and compose inside Conversion.Plan across contexts" do
+    alias Beaver.MLIR.Context
+    alias Beaver.MLIR.Conversion.Plan
+
+    pdl_source =
+      "module {\n  pdl.pattern @rewrite_custom_mul : benefit(1) {\n    %t = pdl.type\n    %lhs = pdl.operand : %t\n    %rhs = pdl.operand : %t\n    %op = pdl.operation \"pdl_test.mul\"(%lhs, %rhs : !pdl.value, !pdl.value) -> (%t : !pdl.type)\n    pdl.rewrite %op {\n      %new_op = pdl.operation \"arith.muli\"(%lhs, %rhs : !pdl.value, !pdl.value) -> (%t : !pdl.type)\n      pdl.replace %op with %new_op\n    }\n  }\n}\n"
+
+    plan =
+      Plan.new(mode: :full)
+      |> Plan.add_legal_dialects(~w(builtin func arith))
+      |> Plan.add_illegal_dialect("pdl_test")
+      |> Plan.add_pdl_patterns(pdl_source, version: "1.0")
+
+    ir =
+      "module {\n  func.func @mul(%a: i32, %b: i32) -> i32 {\n    %0 = \"pdl_test.mul\"(%a, %b) : (i32, i32) -> i32\n    return %0 : i32\n  }\n}\n"
+
+    for _run <- 1..2 do
+      Context.with_context(fn fresh_ctx ->
+        Context.allow_unregistered_dialects(fresh_ctx)
+
+        Beaver.MLIR.Module.with_module(ir, [ctx: fresh_ctx], fn module ->
+          assert {{:ok, ^module, []}, receipt} = Plan.profile(plan, module)
+          assert receipt["beam"]["callback_count"] == 0
+          assert MLIR.to_string(module) =~ "arith.muli"
+          refute MLIR.to_string(module) =~ "pdl_test.mul"
+        end)
+      end)
+    end
+  end
+
+  test "PDL specialization + Module.import_symbols! + inline/sccp eliminates boxing and unused templates", %{ctx: ctx} do
+    alias Beaver.Composer
+    alias Beaver.MLIR.Module
+
+    templates_ir =
+      "module {\n  func.func private @beam.make_pair(%tag: i64, %val: i64) -> !llvm.struct<(i64, i64)> {\n    %u0 = llvm.mlir.undef : !llvm.struct<(i64, i64)>\n    %s0 = llvm.insertvalue %tag, %u0[0] : !llvm.struct<(i64, i64)>\n    %s1 = llvm.insertvalue %val, %s0[1] : !llvm.struct<(i64, i64)>\n    return %s1 : !llvm.struct<(i64, i64)>\n  }\n\n  func.func private @beam.box_int(%v: i64) -> !llvm.struct<(i64, i64)> {\n    %c1 = arith.constant 1 : i64\n    %res = func.call @beam.make_pair(%c1, %v) : (i64, i64) -> !llvm.struct<(i64, i64)>\n    return %res : !llvm.struct<(i64, i64)>\n  }\n\n  func.func private @beam.unbox_int(%t: !llvm.struct<(i64, i64)>) -> i64 {\n    %v = llvm.extractvalue %t[1] : !llvm.struct<(i64, i64)>\n    return %v : i64\n  }\n\n  func.func private @beam.unused_helper(%x: i64) -> i64 {\n    return %x : i64\n  }\n}\n"
+
+    pdl_ir =
+      "module {\n  pdl.pattern @unbox_box_int : benefit(2) {\n    %v = pdl.operand\n    %box_ty = pdl.type\n    %i64_ty = pdl.type : i64\n    %box_sym = pdl.attribute = @beam.box_int\n    %unbox_sym = pdl.attribute = @beam.unbox_int\n    %box = pdl.operation \"func.call\"(%v : !pdl.value) {\"callee\" = %box_sym} -> (%box_ty : !pdl.type)\n    %boxed = pdl.result 0 of %box\n    %unbox = pdl.operation \"func.call\"(%boxed : !pdl.value) {\"callee\" = %unbox_sym} -> (%i64_ty : !pdl.type)\n    pdl.rewrite %unbox {\n      pdl.replace %unbox with (%v : !pdl.value)\n    }\n  }\n}\n"
+
+    user_ir =
+      "module {\n  func.func private @beam.box_int(i64) -> !llvm.struct<(i64, i64)>\n  func.func private @beam.unbox_int(!llvm.struct<(i64, i64)>) -> i64\n\n  func.func @compute(%x: i64) -> !llvm.struct<(i64, i64)> {\n    %b0 = func.call @beam.box_int(%x) : (i64) -> !llvm.struct<(i64, i64)>\n    %u0 = func.call @beam.unbox_int(%b0) : (!llvm.struct<(i64, i64)>) -> i64\n    %sum = arith.addi %u0, %x : i64\n    %out = func.call @beam.box_int(%sum) : (i64) -> !llvm.struct<(i64, i64)>\n    return %out : !llvm.struct<(i64, i64)>\n  }\n}\n"
+
+    Module.with_module(ctx, templates_ir, fn tmpl_mod ->
+      Module.with_module(ctx, user_ir, fn user_mod ->
+        Beaver.MLIR.Rewrite.apply_patterns!(user_mod, [{:pdl, pdl_ir}])
+        after_pdl = MLIR.to_string(user_mod)
+        refute after_pdl =~ "func.call @beam.unbox_int"
+        Module.import_symbols!(user_mod, tmpl_mod, verify_type: true)
+        imported_text = MLIR.to_string(user_mod)
+        assert imported_text =~ "func.func private @beam.make_pair("
+        refute imported_text =~ "@beam.unused_helper"
+        assert MLIR.verify!(user_mod)
+
+        ~w(inline sccp canonicalize cse symbol-dce)
+        |> Enum.reduce(user_mod, &Composer.append(&2, &1))
+        |> Composer.run!()
+
+        final_text = MLIR.to_string(user_mod)
+        assert final_text =~ "arith.addi"
+        assert final_text =~ "llvm.insertvalue"
+        refute final_text =~ "@beam.box_int"
+        refute final_text =~ "@beam.make_pair"
+        refute final_text =~ "func.call"
+      end)
+    end)
+  end
 end

@@ -1,3 +1,46 @@
+defmodule SlangCompleteTest.HygienicMacroHelper do
+  @moduledoc false
+  defmacro def_pinned_unary_op(op_name) do
+    quote do
+      Beaver.Slang.defop(unquote(op_name)(input = ^i64_or_i32),
+        results: [output: ^i64_or_i32],
+        layer: :frontend,
+        metadata: %{wrapped: true}
+      )
+    end
+  end
+end
+
+defmodule SlangCompleteTest.LayeredSlangDialect do
+  @moduledoc false
+  use Beaver.Slang, name: "layered_slang"
+  import SlangCompleteTest.HygienicMacroHelper
+
+  defconstraint i64_or_i32 do
+    any_of([Beaver.MLIR.Type.i64(), Beaver.MLIR.Type.i32()])
+  end
+
+  def_pinned_unary_op(:box_int)
+
+  Beaver.Slang.defops(
+    [
+      {:add, [lhs: :i64, rhs: :i64], [sum: :i64], [], [layer: :core, metadata: %{opcode: 1}]},
+      {:widen, [val: :i64_or_i32], [out: :i64], [], [layer: :core, metadata: %{opcode: 3}]},
+      {:const_int, [], [out: :i64], [value: "#builtin.integer"], layer: :core, metadata: %{opcode: 2}},
+      %{
+        name: :halt,
+        operands: [code: :i32],
+        results: [],
+        traits: [:terminator],
+        layer: :exit,
+        metadata: %{exit_kind: :halt}
+      }
+    ],
+    layer: :default_layer,
+    metadata: %{suite: :layered}
+  )
+end
+
 defmodule SlangCompleteTest do
   use Beaver.Case, async: true
   @moduletag :smoke
@@ -91,5 +134,46 @@ defmodule SlangCompleteTest do
     message = MLIR.Diagnostic.format(diagnostics)
     assert message =~ "/tmp/invalid_slang_source_location.ex:3"
     assert message =~ "the base type or attribute name should start with '!' or '#'"
+  end
+
+  test "loads hygienic macro-pinned and table-driven Slang ops, exposes schema digest, and verifies layers",
+       %{ctx: ctx} do
+    alias Beaver.MLIR.{Context, Module}
+    alias Beaver.Slang
+    alias SlangCompleteTest.LayeredSlangDialect, as: Dialect
+
+    digest = Dialect.__slang_schema_digest__()
+    assert String.starts_with?(digest, "sha256:") and byte_size(digest) == 71
+    assert Slang.schema_digest(Dialect) == digest
+    qualified = &Enum.map(&1, fn name -> "layered_slang." <> name end)
+    assert Dialect.__slang_operations__() == qualified.(~w(box_int add widen const_int halt))
+    assert Dialect.__slang_operations__(:core) == qualified.(~w(add widen const_int))
+    assert Dialect.__slang_operations__(:frontend) == ["layered_slang.box_int"]
+    assert Dialect.__slang_operations__(:exit) == ["layered_slang.halt"]
+    assert Dialect.__slang_layer__("box_int") == :frontend
+    assert Dialect.__slang_layer__(:add) == :core
+    assert Dialect.__slang_metadata__("add") == %{suite: :layered, opcode: 1}
+    assert Dialect.__slang_metadata__("box_int") == %{wrapped: true}
+    assert Slang.load(ctx, Dialect) |> MLIR.LogicalResult.success?()
+    assert Context.terminator?(ctx, "layered_slang.halt")
+
+    frontend_ir =
+      "module {\n  func.func @with_frontend(%x: i64, %code: i32) {\n    %0 = \"layered_slang.box_int\"(%x) : (i64) -> i64\n    %w = \"layered_slang.widen\"(%code) : (i32) -> i64\n    %1 = \"layered_slang.const_int\"() {value = 5 : i64} : () -> i64\n    %2 = \"layered_slang.add\"(%0, %w) : (i64, i64) -> i64\n    %3 = \"layered_slang.add\"(%2, %1) : (i64, i64) -> i64\n    \"layered_slang.halt\"(%code) : (i32) -> ()\n  }\n}\n"
+
+    Module.with_module(ctx, frontend_ir, fn mod ->
+      assert MLIR.verify!(mod)
+      assert ^mod = Slang.verify_layers!(mod, Dialect, allow: [:frontend, :core, :exit])
+      assert :ok = Slang.verify_layers(mod, Dialect, [:frontend, :core, :exit])
+
+      assert {:error, [%{operation: "layered_slang.box_int", layer: :frontend}]} =
+               Slang.verify_layers(mod, Dialect, allow: [:core, :exit])
+
+      assert {:error, [%{operation: "layered_slang.halt", layer: :exit}]} =
+               Slang.verify_layers(mod, Dialect, forbid: [:exit])
+
+      assert_raise ArgumentError, ~r/layer verification failed/, fn ->
+        Slang.verify_layers!(mod, Dialect, allow: [:core, :exit])
+      end
+    end)
   end
 end
