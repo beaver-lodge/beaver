@@ -7,8 +7,7 @@ defmodule Beaver.AutotunerTest do
   alias Beaver.Autotuner
   alias Beaver.Build.Diagnostic
 
-  @moduletag :smoke
-
+  @tag :smoke
   test "evaluates candidates concurrently, ranks deterministically, and hits ArtifactCache on repeat runs" do
     cache_dir = Path.join(System.tmp_dir!(), "beaver_autotuner_cache_#{System.unique_integer([:positive])}")
     on_exit(fn -> File.rm_rf(cache_dir) end)
@@ -63,6 +62,7 @@ defmodule Beaver.AutotunerTest do
     assert decoded["best"]["config"]["tile"] == 64
   end
 
+  @tag :smoke
   test "isolates crashes, error returns, and per-candidate timeout circuit breakers" do
     candidates = [
       %{id: :fast_good, mode: :ok, score: 5.0},
