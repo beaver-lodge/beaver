@@ -7,7 +7,6 @@ defmodule Beaver.MLIR.CAPI.Handwritten do
         execution_worker execution_dirty execution_auto
         type_converter_add_conversion_map conversion_populate_structural
         type_converter_reply_callback type_converter_reply_types type_converter_reply_values optimization_remarks_attach
-        safepoint_repair_dominance
       )}, {2, ~w(
         analysis_invalidate analysis_mutation transform_prepare pdl_pattern_add
         callback_reply cuda_module_get_function cuda_memcpy_htod cuda_memcpy_dtoh
@@ -18,7 +17,7 @@ defmodule Beaver.MLIR.CAPI.Handwritten do
         op_remove_attr op_remove_discardable_attr op_blocks entity_is_null
       )}, {3, ~w(
         callback_reply_code cuda_func_set_attribute cuda_memcpy_dtod compile_llvm_ir_to_ptx
-        extract_function_module split_mlir_module safepoint_analyze batch_live_out
+        extract_function_module split_mlir_module batch_live_out
         conversion_target_add_static jit_invoke_with_terms jit_invoke_with_terms_cpu_bound
         jit_invoke_with_terms_io_bound type_converter_reply_value
         type_is_dynamic_named op_set_attr entity_equal
@@ -44,7 +43,7 @@ defmodule Beaver.MLIR.CAPI.Handwritten do
         op_operands op_results op_successors op_block op_next op_parent
         value_uses value_has_uses op_operand_owner op_operand_number attr_dense_i64_values
       )}, {5, ~w(
-        action_tracing_attach safepoint_lower_resumable find_ops
+        action_tracing_attach find_ops
       )}, {0, ~w(
         execution_build_mode execution_clock llvm_host_target
         cuda_available cuda_device_count cuda_synchronize triton_register_passes peak_rss process_cpu_time

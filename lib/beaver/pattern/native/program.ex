@@ -139,13 +139,25 @@ defmodule Beaver.Pattern.Native.Program do
   defp encode_c_abi_return!(other), do: raise(ArgumentError, "invalid :c_abi_call :return_type: #{inspect(other)}")
 
   defp encode_c_abi_param!(param) do
-    case MLIR.CABI.parameter!(param) do
+    case normalize_c_abi_param!(param) do
       {:in, _, _} -> {9, 0, nil, nil}
       {:aggregate, nil, _} -> {10, 0, nil, nil}
       {:aggregate, type, _} -> {10, 0, nil, type_value!(type)}
       {:out, type, opts} -> {11, bool_flag(opts, :zero_init, true, 1), nil, type_value!(type)}
     end
   end
+
+  defp normalize_c_abi_param!(:in), do: {:in, nil, []}
+  defp normalize_c_abi_param!({:in, type}), do: {:in, type, []}
+  defp normalize_c_abi_param!(kind) when kind in [:aggregate, :in_ptr], do: {:aggregate, nil, []}
+  defp normalize_c_abi_param!({kind, type}) when kind in [:aggregate, :in_ptr], do: {:aggregate, type, []}
+  defp normalize_c_abi_param!({kind, type}) when kind in [:out, :out_ptr], do: {:out, type, [zero_init: true]}
+
+  defp normalize_c_abi_param!({kind, type, opts}) when kind in [:out, :out_ptr] and is_list(opts),
+    do: {:out, type, Keyword.put_new(opts, :zero_init, true)}
+
+  defp normalize_c_abi_param!(other),
+    do: raise(ArgumentError, "invalid :c_abi_call parameter spec: #{inspect(other)}")
 
   defp type_checks(kind, types),
     do: Enum.map(types, fn {index, type} -> {kind, index!(index), nil, type_value!(type)} end)

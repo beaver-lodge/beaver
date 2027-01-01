@@ -22,8 +22,15 @@ defmodule Beaver.Pattern.PDL do
     %__MODULE__{entries: entries, digest: digest}
   end
 
-  def fetch(key, revision, build) when is_function(build, 0),
-    do: Beaver.Build.ArtifactCache.fetch_revision(__MODULE__, key, revision, fn -> new(build.()) end)
+  def fetch(key, revision, build) when is_function(build, 0) do
+    cache_key = {__MODULE__, key}
+    cache_rev = {__MODULE__.__info__(:md5), revision}
+
+    case :persistent_term.get(cache_key, nil) do
+      {^cache_rev, value} -> value
+      _ -> tap(new(build.()), &:persistent_term.put(cache_key, {cache_rev, &1}))
+    end
+  end
 
   def source(%__MODULE__{entries: entries}),
     do: IO.iodata_to_binary(["module {\n", Enum.map(entries, &elem(&1, 1)), "}\n"])

@@ -1,5 +1,6 @@
 defmodule Beaver.Pattern.PDL.Source do
   @moduledoc "PDL text constructors. Names and literal attribute/type fragments are trusted MLIR syntax; parsing verifies the result."
+  @bare_ident_regex ~r/\A[a-zA-Z_$][a-zA-Z0-9_$.$-]*\z/
   def declarations(operands, types, attributes) do
     [
       Enum.map(operands, &"%#{&1} = pdl.operand\n"),
@@ -96,12 +97,46 @@ defmodule Beaver.Pattern.PDL.Source do
     match = [
       "%args = pdl.operands\n",
       declarations([], types,
-        src: Beaver.MLIR.Template.check_symbol!(from),
-        dst: Beaver.MLIR.Template.check_symbol!(to)
+        src: check_symbol!(from),
+        dst: check_symbol!(to)
       ),
       call.(:call, :src)
     ]
 
     rule(name, from, benefit, match, :call, [call.(:bound, :dst), replace(:call, :bound)])
+  end
+
+  defp check_symbol!(name) do
+    clean = name |> to_string() |> String.trim_leading("@")
+
+    cond do
+      clean == "" ->
+        raise ArgumentError, "empty MLIR symbol name"
+
+      Regex.match?(@bare_ident_regex, clean) ->
+        "@" <> clean
+
+      String.contains?(clean, ["\n", "\r", <<0>>]) ->
+        raise ArgumentError, "invalid control character in MLIR symbol name: #{inspect(name)}"
+
+      true ->
+        "@" <> escape_string_literal(clean)
+    end
+  end
+
+  defp escape_string_literal(bin) do
+    body =
+      for <<byte <- bin>>, into: "" do
+        case byte do
+          ?\\ -> "\\\\"
+          ?" -> "\\\""
+          ?\n -> "\\n"
+          ?\t -> "\\t"
+          b when b in 32..126 -> <<b>>
+          b -> "\\" <> (Integer.to_string(b, 16) |> String.pad_leading(2, "0") |> String.downcase())
+        end
+      end
+
+    "\"" <> body <> "\""
   end
 end

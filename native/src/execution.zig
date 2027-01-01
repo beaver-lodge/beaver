@@ -6,7 +6,29 @@ const prelude = @import("prelude.zig");
 const c = prelude.c;
 const m = @import("mlir_capi.zig");
 const diagnostic = @import("diagnostic.zig");
-const batch = @import("ir_batch.zig");
+const SymListCtx = struct {
+    env: beam.env,
+    list: std.ArrayListUnmanaged(beam.term) = .empty,
+    oom: bool = false,
+};
+fn appendSymCallback(sr: m.StringRef.T, user_data: ?*anyopaque) callconv(.c) void {
+    const ctx_ptr: *SymListCtx = @ptrCast(@alignCast(user_data.?));
+    if (ctx_ptr.oom) return;
+    const slice = if (sr.length == 0) "" else sr.data[0..@intCast(sr.length)];
+    ctx_ptr.list.append(beam.allocator, beam.make_slice(ctx_ptr.env, slice)) catch {
+        ctx_ptr.oom = true;
+    };
+}
+fn referencedSymbols(env: beam.env, ctx: m.Context.T, arguments: beam.term) !beam.term {
+    const args = try tuple(env, arguments, 1);
+    const root = try m.Operation.resource.fetch(env, args[0]);
+    if (root.ptr == null or !c.mlirContextEqual(ctx, c.mlirOperationGetContext(root))) return error.ContextMismatch;
+    var cb_ctx = SymListCtx{ .env = env };
+    defer cb_ctx.list.deinit(beam.allocator);
+    c.beaverSymbolTableWalkReferencedSymbols(root, appendSymCallback, &cb_ctx);
+    if (cb_ctx.oom) return error.OutOfMemory;
+    return beam.make_term_list(env, cb_ctx.list.items);
+}
 fn clock() i64 {
     return @intCast(c.beaverExecutionClock());
 }
@@ -19,7 +41,7 @@ pub fn tuple(env: beam.env, term: beam.term, count: usize) ![]const beam.term {
     if (e.enif_get_tuple(env, term, &n, &terms) == 0 or n != count) return error.InvalidExecutionArguments;
     return terms[0..count];
 }
-const Command = enum { batch_schema, transform, analysis, verify, pass, rewrite, snapshot, update, build, referenced_symbols, parse, create_pass, create_pattern, destroy, speculatability, memory_effects, replace_uses, conversion, convert_type };
+const Command = enum { transform, analysis, verify, pass, rewrite, referenced_symbols, parse, create_pass, create_pattern, destroy, speculatability, memory_effects, replace_uses, conversion, convert_type };
 const Work = struct {
     context: m.Context.T,
     command: Command,
@@ -58,7 +80,6 @@ const Work = struct {
     fn execute(self: Work) !beam.term {
         const env = self.env;
         switch (self.command) {
-            .batch_schema => return beam.make_slice(env, @import("batch_protocol.zig").schema.source),
             .transform => return @import("prepared_transform.zig").apply(env, self.context, self.arguments, self.recipient),
             .analysis => return @import("analysis.zig").query(env, self.context, self.arguments, self.recipient),
             .conversion => return @import("conversion.zig").convert(env, self.context, self.arguments, self.profile),
@@ -108,10 +129,7 @@ const Work = struct {
                 const config = try m.GreedyRewriteDriverConfig.resource.fetch(env, args[2]);
                 return self.invoke("mlirApplyPatternsAndFoldGreedilyWithOp", .{ op, patterns, config });
             },
-            .snapshot => return batch.snapshot(env, self.context, self.arguments),
-            .update => return diagnostic.call_with_diagnostics(env, self.context, batch.update, .{ env, self.context, self.arguments }),
-            .build => return diagnostic.call_with_diagnostics(env, self.context, batch.build, .{ env, self.context, self.arguments }),
-            .referenced_symbols => return batch.referencedSymbols(env, self.context, self.arguments),
+            .referenced_symbols => return referencedSymbols(env, self.context, self.arguments),
         }
     }
     fn result(self: Work) beam.term {
@@ -172,7 +190,7 @@ pub fn execution_worker(env: beam.env, _: c_int, args: [*c]const beam.term) !bea
 pub fn execution_dirty(env: beam.env, _: c_int, args: [*c]const beam.term) !beam.term {
     const work = try Work.init(env, args);
     switch (work.command) {
-        .verify, .snapshot, .update, .build, .referenced_symbols, .batch_schema => {},
+        .verify, .referenced_symbols => {},
         else => return error.DirtyExecutionRequiresCallbackFreeCommand,
     }
     if (c.beaverExecutionHasCallbacks(work.context)) return error.CallbackContextRequiresWorker;

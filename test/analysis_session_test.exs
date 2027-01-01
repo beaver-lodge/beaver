@@ -28,7 +28,11 @@ defmodule Beaver.MLIR.AnalysisSessionTest do
                ])
 
       assert %{generation: 0, results: [true]} = AnalysisSession.query(session, [{:dominates, add, mul}])
-      assert {:ok, _, _} = MLIR.IRBatch.update(module, [{:operand, mul, 0, arg}], analysis_session: session)
+
+      AnalysisSession.mutate(session, fn ->
+        MLIR.CAPI.mlirOperationSetOperand(mul, 0, arg)
+      end)
+
       assert %{generation: 2, cached: []} = AnalysisSession.stats(session)
       assert AnalysisSession.dead_after?(session, value, add)
     end)

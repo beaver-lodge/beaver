@@ -1,7 +1,6 @@
 defmodule Beaver.BttDrivenRefactoringTest do
   use Beaver.Case, async: true
-  alias Beaver.MLIR.{Attribute, Context, Conversion, Operation, Target}
-  alias Beaver.MLIR.{AnalysisSession, CAPI, ExecutionEngine, IRBatch, Safepoint, SymbolTable, Type, TypeConverter}
+  alias Beaver.MLIR.{Context, Conversion, ExecutionEngine, SymbolTable, Target, Type, TypeConverter}
   alias Conversion.Plan
   alias Target.LLVMIR
   alias Beaver.Pattern.Native.Program
@@ -173,37 +172,6 @@ defmodule Beaver.BttDrivenRefactoringTest do
     end
   end
 
-  describe "ir_batch" do
-    test "builds basic block in one submission", %{ctx: ctx} do
-      ir =
-        "module {\n  func.func @batch_target(%x: i32, %y: i32) -> i32 {\n    return %x : i32\n  }\n}\n"
-
-      Beaver.MLIR.Module.with_module(ir, [ctx: ctx], fn module ->
-        func = module |> MLIR.Module.body() |> Beaver.Walker.operations() |> Enum.at(0)
-        block = func |> Beaver.Walker.regions() |> Enum.at(0) |> Beaver.Walker.blocks() |> Enum.at(0)
-        [old_ret] = Enum.to_list(Beaver.Walker.operations(block))
-        i32 = Type.i32(ctx: ctx)
-
-        specs = [
-          %{name: "arith.constant", results: [i32], attributes: [value: Attribute.integer(i32, 10)]},
-          %{name: "arith.addi", operands: [{:block_arg, 0}, {:block_arg, 1}], results: [i32]},
-          %{name: "arith.muli", operands: [{:op, 1}, {:result, 0, 0}], results: [i32]},
-          %{name: "func.return", operands: [{:op, 2}]}
-        ]
-
-        assert {ops, results} = IRBatch.build!({:before, old_ret}, specs, ctx: ctx)
-        assert length(ops) == 4 and length(results) == 4
-        CAPI.mlirOperationRemoveFromParent(old_ret)
-        Operation.destroy(old_ret)
-        assert MLIR.verify!(module)
-        rendered = MLIR.to_string(module)
-
-        assert rendered =~ "arith.constant 10 : i32" and
-                 rendered =~ "arith.addi %arg0, %arg1 : i32" and rendered =~ "arith.muli"
-      end)
-    end
-  end
-
   describe "execution engine" do
     test "lowers C ABI aggregate calls", %{ctx: ctx} do
       Context.allow_unregistered_dialects(ctx)
@@ -270,33 +238,6 @@ defmodule Beaver.BttDrivenRefactoringTest do
           ExecutionEngine.invoke!(jit, "entry", [arg], ret)
           assert Beaver.Native.to_term(ret) == 42
         end)
-      end)
-    end
-  end
-
-  describe "safepoint" do
-    test "analyzes liveness and lowers resumable CFG", %{ctx: ctx} do
-      Context.allow_unregistered_dialects(ctx)
-
-      ir =
-        "module {\n  func.func @coro(%state: i32, %input: i64) -> i32 {\n    %c1 = arith.constant 1 : i64\n    %v1 = arith.addi %input, %c1 : i64\n    \"coro.suspend\"() : () -> ()\n    %c2 = arith.constant 2 : i64\n    %v2 = arith.muli %v1, %c2 : i64\n    \"coro.suspend\"() : () -> ()\n    %done = arith.trunci %v2 : i64 to i32\n    return %done : i32\n  }\n}\n"
-
-      Beaver.MLIR.Module.with_module(ir, [ctx: ctx], fn module ->
-        func_op = module |> MLIR.Module.body() |> Beaver.Walker.operations() |> Enum.at(0)
-        analysis = Safepoint.analyze(func_op, ["coro.suspend"], exclude_entry_args: true)
-        assert analysis.slot_count == 1
-        assert [%{slots: [0]}, %{slots: [0]}] = analysis.safepoints
-
-        AnalysisSession.with(module, fn session ->
-          assert AnalysisSession.safepoints(session, func_op, ["coro.suspend"], exclude_entry_args: true).slot_count ==
-                   1
-        end)
-
-        assert ^func_op = Safepoint.lower_resumable!(func_op, safepoints: ["coro.suspend"], state_arg: 0)
-        assert MLIR.verify!(module)
-        lowered_ir = MLIR.to_string(module)
-        assert lowered_ir =~ "cf.switch" and lowered_ir =~ "coro.save" and lowered_ir =~ "coro.load"
-        refute lowered_ir =~ "coro.suspend"
       end)
     end
   end

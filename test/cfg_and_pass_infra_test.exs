@@ -2,8 +2,7 @@ defmodule Beaver.CFGAndPassInfraTest do
   use ExUnit.Case, async: true
 
   alias Beaver.{MLIR, Walker}
-  alias Beaver.MLIR.{Block, CFG, Context, IRBatch, IRRewriter, Module, Operation, RewriterBase, SymbolTable, Value}
-  alias Beaver.MLIR.IRBatch.Expressions, as: E
+  alias Beaver.MLIR.{Block, CFG, Context, IRRewriter, Module, Operation, RewriterBase, SymbolTable, Value}
   alias Beaver.MLIR.Pass.Fixpoint
 
   @loop_and_diamond_mlir """
@@ -159,34 +158,30 @@ defmodule Beaver.CFGAndPassInfraTest do
     end)
   end
 
-  test "Value, Operation, SymbolTable convenience sugar and RewriterBase.emit_expr/staged_rewrite" do
-    spec = %{
-      name: "calc",
-      inputs: [a: :i64, b: :i64],
-      results: [:i64],
-      blocks: [
-        %{
-          name: :entry,
-          body: [
-            %{name: "arith.muli", operands: [:a, :b], results: [:i64], attributes: [], bind: :dead},
-            %{name: "arith.addi", operands: [:a, :b], results: [:i64], attributes: [], bind: :sum},
-            %{
-              name: "func.call",
-              operands: [:sum],
-              results: [:i64],
-              attributes: [callee: {:flat_symbol, "external_helper"}],
-              bind: :ext
-            },
-            %{name: "func.return", operands: [:ext], results: [], attributes: [], bind: nil}
-          ]
-        }
-      ]
+  test "Value, Operation, SymbolTable convenience sugar and RewriterBase.staged_rewrite" do
+    ir = """
+    module {
+      func.func private @external_helper(i64) -> i64
+      func.func @calc(%a: i64, %b: i64) -> i64 {
+        %dead = arith.muli %a, %b : i64
+        %sum = arith.addi %a, %b : i64
+        %ext = func.call @external_helper(%sum) : (i64) -> i64
+        return %ext : i64
+      }
     }
+    """
 
     Context.with_context(fn ctx ->
-      module = IRBatch.build_module!(ctx, [spec], verify: false)
+      module = Module.create!(ir, ctx: ctx)
 
       try do
+        # Drop the declaration so SymbolTable.declare_called_functions! must infer and re-insert it.
+        Operation.with_symbol_table(Operation.from_module(module), fn st ->
+          SymbolTable.erase(st, SymbolTable.lookup(st, "external_helper"))
+        end)
+
+        refute Map.has_key?(SymbolTable.function_signatures(module), "external_helper")
+
         # SymbolTable.declare_called_functions! infers @external_helper automatically.
         SymbolTable.declare_called_functions!(module)
         assert MLIR.verify!(module)
@@ -197,7 +192,7 @@ defmodule Beaver.CFGAndPassInfraTest do
         [entry] = Operation.blocks(func)
         [dead_op, sum_op, call_op, _ret_op] = Block.operations_list(entry)
         [sum_val] = Operation.results_list(sum_op)
-        [a_val, b_val] = Block.arguments(entry)
+        [a_val, _b_val] = Block.arguments(entry)
 
         assert Value.defining_op(sum_val) |> MLIR.identity() == MLIR.identity(sum_op)
         assert Value.defining_op(a_val) == nil
@@ -209,7 +204,7 @@ defmodule Beaver.CFGAndPassInfraTest do
         assert Operation.attribute_value(call_op, "callee") == "external_helper"
         assert Operation.attribute_value(call_op, "missing_attr", :fallback) == :fallback
 
-        # RewriterBase.staged_rewrite safely removes dead ops while emit_expr evaluates deferred IRBatch expressions.
+        # RewriterBase.staged_rewrite safely removes dead ops.
         IRRewriter.with_rewriter(ctx, fn r ->
           removed =
             RewriterBase.staged_rewrite(
@@ -226,11 +221,6 @@ defmodule Beaver.CFGAndPassInfraTest do
 
           assert removed == 1
           assert dead_op != nil
-
-          RewriterBase.set_insertion_point_before(r, sum_op)
-          expr = E.select(E.cmp(:sgt, a_val, b_val), E.add(a_val, E.int(1)), E.sub(b_val, E.int(1)))
-          replacement = RewriterBase.emit_expr(r, sum_op, expr)
-          RewriterBase.replace_and_erase!(r, sum_op, replacement)
         end)
 
         assert MLIR.verify!(module)
@@ -248,24 +238,18 @@ defmodule Beaver.CFGAndPassInfraTest do
   end
 
   test "Pass.Fixpoint drives iterative passes to convergence and reports per-pass stats" do
-    spec = %{
-      name: "dead_chain",
-      inputs: [x: :i64],
-      results: [:i64],
-      blocks: [
-        %{
-          name: :entry,
-          body: [
-            %{name: "arith.addi", operands: [:x, :x], results: [:i64], attributes: [], bind: :d1},
-            %{name: "arith.addi", operands: [:d1, :x], results: [:i64], attributes: [], bind: :d2},
-            %{name: "func.return", operands: [:x], results: [], attributes: [], bind: nil}
-          ]
-        }
-      ]
+    ir = """
+    module {
+      func.func @dead_chain(%x: i64) -> i64 {
+        %d1 = arith.addi %x, %x : i64
+        %d2 = arith.addi %d1, %x : i64
+        return %x : i64
+      }
     }
+    """
 
     Context.with_context(fn ctx ->
-      Module.with_module(IRBatch.build_module!(ctx, [spec]), fn module ->
+      Module.with_module(ctx, ir, fn module ->
         # Each round deletes at most one unused arith.addi, requiring 2 change rounds + 1 fixed-point round.
         erase_one_dead = fn mod ->
           dead =

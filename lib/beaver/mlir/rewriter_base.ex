@@ -24,7 +24,6 @@ defmodule Beaver.MLIR.RewriterBase do
                        emit_op: 3..5,
                        emit_results: 3..5,
                        emit: 3..5,
-                       emit_expr: 3..3,
                        scf_if: 5..6,
                        pack_struct: 4..4,
                        unpack_struct: 3..4
@@ -39,7 +38,6 @@ defmodule Beaver.MLIR.RewriterBase do
       :emit_op,
       :emit_results,
       :emit,
-      :emit_expr,
       :erase_safe!,
       :replace_and_erase!,
       :staged_rewrite,
@@ -330,56 +328,6 @@ defmodule Beaver.MLIR.RewriterBase do
     Enum.each(plan, &apply_fn.(&1, base))
     length(plan)
   end
-
-  @doc """
-  Evaluates a deferred `Beaver.MLIR.IRBatch.Expressions` tree (or raw `MLIR.Value` / nested list /
-  tuple) directly at `rewriter`'s current insertion point, returning the emitted `MLIR.Value`(s).
-
-  Allows the same `IRBatch.Expressions` combinators to be shared seamlessly between offline
-  `IRBatch.Builder` construction and in-place `RewriterBase` lowering/rewriting.
-  """
-  @spec emit_expr(rewriter_like(), anchor(), term()) :: term()
-  def emit_expr(rewriter, anchor, expr) do
-    base = to_base(rewriter)
-    do_emit_expr(base, anchor, expr)
-  end
-
-  @expr_predicates Map.new(Enum.with_index(~w(eq ne slt sle sgt sge ult ule ugt uge)a))
-
-  defp do_emit_expr(_base, _anchor, %Value{} = value), do: value
-
-  defp do_emit_expr(base, anchor, {MLIR.IRBatch.Builder, :constant, [type, value]}) do
-    emit(base, anchor, "arith.constant", [value: {type, value}], [type])
-  end
-
-  defp do_emit_expr(base, anchor, {MLIR.IRBatch.Builder, :binary, [op, operands, type]}) do
-    vals = Enum.map(operands, &do_emit_expr(base, anchor, &1))
-    emit(base, anchor, "arith.#{op}", vals, [type])
-  end
-
-  defp do_emit_expr(base, anchor, {MLIR.IRBatch.Builder, :compare, [pred, lhs, rhs]}) do
-    lv = do_emit_expr(base, anchor, lhs)
-    rv = do_emit_expr(base, anchor, rhs)
-    emit(base, anchor, "arith.cmpi", [lv, rv, predicate: {:i64, Map.fetch!(@expr_predicates, pred)}], [:i1])
-  end
-
-  defp do_emit_expr(base, anchor, {MLIR.IRBatch.Builder, :call, [symbol, operands, result_types]}) do
-    vals = Enum.map(operands, &do_emit_expr(base, anchor, &1))
-    emit(base, anchor, "func.call", vals ++ [callee: {:symbol, symbol}], result_types)
-  end
-
-  defp do_emit_expr(base, anchor, {MLIR.IRBatch.Builder, :value, [op_name, operands, type, attrs]}) do
-    vals = Enum.map(operands, &do_emit_expr(base, anchor, &1))
-    emit(base, anchor, op_name, vals ++ attrs, [type])
-  end
-
-  defp do_emit_expr(base, anchor, list) when is_list(list), do: Enum.map(list, &do_emit_expr(base, anchor, &1))
-
-  defp do_emit_expr(base, anchor, tuple) when is_tuple(tuple) do
-    tuple |> Tuple.to_list() |> Enum.map(&do_emit_expr(base, anchor, &1)) |> List.to_tuple()
-  end
-
-  defp do_emit_expr(_base, _anchor, other), do: other
 
   @doc "Converts any rewriter handle (`RewriterBase`, `PatternRewriter`, or `ConversionPatternRewriter`) to `RewriterBase`."
   @spec to_base(rewriter_like()) :: t()
