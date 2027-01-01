@@ -41,3 +41,4 @@ zig-out
 /zig-pkg/
 /scripts/install_llvm/_build/
 /scripts/install_llvm/deps/
+/backends/llvm-lite/build/

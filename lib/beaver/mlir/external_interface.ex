@@ -2,6 +2,11 @@ alias Beaver.MLIR.{CAPI, Context}
 
 defmodule Beaver.MLIR.ExternalInterface do
   @moduledoc """
+  > #### RFC 0001 Phase 1 Freeze {: .warning}
+  >
+  > Callback-backed C++->BEAM re-entrant external interfaces are **frozen** and
+  > scheduled for retirement in Beaver 2.0 (see `Beaver.Deprecation`).
+
   Owns callback-backed MLIR external interface models.
 
   Every attachment has a dedicated BEAM process. Native MLIR work invokes the callbacks from a context worker and

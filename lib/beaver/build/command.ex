@@ -72,7 +72,7 @@ defmodule Beaver.Build.Command do
     if opts[:max_concurrency] && not (is_integer(opts[:max_concurrency]) and opts[:max_concurrency] > 0),
       do: raise(ArgumentError, "jobs must be a positive integer")
 
-    if opts[:backend] && to_string(opts[:backend]) not in ~w(llvm interp),
+    if opts[:backend] && to_string(opts[:backend]) not in ~w(llvm llvm_lite interp),
       do: raise(ArgumentError, "unsupported backend")
 
     if opts[:profile] do

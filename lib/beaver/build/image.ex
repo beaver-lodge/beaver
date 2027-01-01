@@ -39,7 +39,7 @@ defmodule Beaver.Build.Image do
 
   defp resolve_backend!(opts) do
     backend = opts |> Keyword.get(:backend, :llvm) |> to_string() |> String.downcase()
-    unless backend in ~w(llvm interp), do: raise(ArgumentError, "unsupported image backend: #{backend}")
+    unless backend in ~w(llvm llvm_lite interp), do: raise(ArgumentError, "unsupported image backend: #{backend}")
     backend
   end
 

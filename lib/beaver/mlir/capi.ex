@@ -1,5 +1,12 @@
 defmodule Beaver.MLIR.CAPI do
   @moduledoc """
+  > #### RFC 0001 Phase 1 Freeze {: .warning}
+  >
+  > This fine-grained MLIR C-API reflection surface is **frozen** (ceiling:
+  > `Beaver.Deprecation.capi_freeze_ceiling/0` generated wrappers) and scheduled
+  > for retirement in Beaver 2.0 in favor of coarse-grained Binary IR (`BVIR1`)
+  > and `Beaver.LLVM.Lite`. No new fine-grained C-API wrappers are accepted.
+
   This module ships MLIR's C API. These NIFs are generated from headers in LLVM repo and this repo's headers providing supplemental functions.
 
   ## MLIR CAPIs might trigger Elixir code execution

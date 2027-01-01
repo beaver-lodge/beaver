@@ -1,5 +1,6 @@
 exclude = [
   stderr: true,
+  unix: not match?({:unix, _}, :os.type()),
   cuda: :os.type() != {:unix, :linux},
   cuda_runtime: :os.type() != {:unix, :linux} or System.get_env("CI") == "true"
 ]

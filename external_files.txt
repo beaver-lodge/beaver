@@ -7,3 +7,6 @@ native/**/*.h
 native/**/*.cpp
 native/**/*.exs
 Makefile
+backends/llvm-lite/Makefile
+backends/llvm-lite/include/*.h
+backends/llvm-lite/src/*.c

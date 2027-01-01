@@ -1,4 +1,6 @@
 defmodule Beaver.MLIR.CallbackServer do
+  # Frozen under RFC 0001 Phase 1 (`Beaver.Deprecation`): do not add new
+  # C++->BEAM re-entrant callback paths.
   @moduledoc false
   use GenServer
   require Logger
