@@ -91,6 +91,7 @@ defmodule Beaver.MixProject do
           Beaver.Pattern,
           ~r/^Beaver\.Pattern\.Native/,
           Beaver.Slang,
+          ~r/^Beaver\.Slang\./,
           ~r"Beaver.Exterior.*",
           Beaver.SSA
         ],
@@ -104,6 +105,10 @@ defmodule Beaver.MixProject do
         ],
         ENIF: [
           ~r"Beaver.ENIF.*"
+        ],
+        "MLIR CFG & Fixpoint": [
+          Beaver.MLIR.CFG,
+          Beaver.MLIR.Pass.Fixpoint
         ],
         MLIR: [
           ~r"Beaver.MLIR(?!\.Dialect).*"

@@ -178,4 +178,121 @@ defmodule Beaver.CAPIWrappersTest do
       end)
     end)
   end
+
+  test "Context.with_context and Module.with_module manage lifecycle and options" do
+    rendered =
+      Context.with_context([allow_unregistered: true], fn ctx ->
+        assert Context.allow_unregistered_dialects?(ctx)
+
+        Module.with_module(ctx, fn empty_mod ->
+          assert MLIR.verify!(empty_mod)
+          body = Module.body(empty_mod)
+          assert Enum.to_list(Block.operations(body)) == []
+        end)
+
+        ir = "module {\n  \"unreg.marker\"() {tag = \"ok\"} : () -> ()\n}\n"
+
+        Module.with_module(ctx, ir, fn mod ->
+          assert MLIR.verify!(mod)
+          MLIR.to_string(mod)
+        end)
+      end)
+
+    assert rendered =~ "unreg.marker"
+  end
+
+  test "Region, Block, Identifier, and Operation navigation/attribute wrappers" do
+    alias Beaver.MLIR.{Identifier, Location}
+    alias Beaver.Walker
+
+    Context.with_context(fn ctx ->
+      loc = Location.unknown(ctx: ctx)
+      region = Region.create()
+
+      try do
+        assert Region.first_block(region) == nil
+        assert Enum.to_list(Region.blocks(region)) == []
+        b0 = Region.append_block(region, [{Type.i32(ctx: ctx), loc}])
+        b1 = Region.append_block(region, [Type.i64(ctx: ctx)], location: loc)
+        assert Region.blocks(region) |> Enum.count() == 2
+        assert Block.equal?(Region.first_block(region), b0)
+        refute Block.equal?(b0, b1)
+        assert Block.parent_region(b0) != nil
+        assert Block.parent_operation(b0) == nil
+        extra_arg = Block.add_arg!(b0, Type.i1(ctx: ctx), location: loc)
+        assert MLIR.to_string(Value.type(extra_arg)) == "i1"
+        named = Block.add_named_args!(b1, [lhs: Type.i32(ctx: ctx), rhs: Type.i64(ctx: ctx)], location: loc)
+        assert Map.keys(named) |> Enum.sort() == [:lhs, :rhs]
+        assert length(Block.arguments(b1)) == 3
+      after
+        Region.destroy(region)
+      end
+
+      [id_a, id_b, id_c] = Enum.map(~w(sym_name sym_name other_attr), &Identifier.get(&1, ctx: ctx))
+      assert Identifier.to_string(id_a) == "sym_name"
+      assert Identifier.equal?(id_a, id_b)
+      refute Identifier.equal?(id_a, id_c)
+      Context.allow_unregistered_dialects(ctx)
+
+      ir =
+        "module {\n  func.func @demo(%x: i64) -> i64 {\n    %0 = \"demo.first\"(%x) {a = 1 : i64, b = \"two\", c = true} : (i64) -> i64\n    %1 = \"demo.second\"(%0) : (i64) -> i64\n    return %1 : i64\n  }\n}\n"
+
+      Module.with_module(ctx, ir, fn mod ->
+        mod_op = Operation.from_module(mod)
+        mod_body = Module.body(mod_op)
+        [func_op] = Enum.to_list(Block.operations(mod_body))
+        [entry] = func_op |> Walker.regions() |> Enum.at(0) |> Region.blocks() |> Enum.to_list()
+        [op0, op1, term] = Enum.to_list(Block.operations(entry))
+        assert Operation.name(Block.first_operation(entry)) == "demo.first"
+        assert Operation.name(Block.terminator(entry)) == "func.return"
+        assert Operation.next_in_block(term) == nil
+        assert Operation.name(Operation.next_in_block(op0)) == "demo.second"
+        assert Operation.block(op0) != nil
+        assert Operation.name(Operation.parent_op(op0)) == "func.func"
+        assert Operation.name(Operation.root(op0)) == "builtin.module"
+        assert Operation.name(Operation.enclosing_symbol_table(op0)) == "builtin.module"
+        Operation.copy_attributes(op0, op1, only: [:a, "b"])
+        rendered1 = MLIR.to_string(op1)
+        assert rendered1 =~ "a = 1 : i64"
+        assert rendered1 =~ ~s(b = "two")
+        refute rendered1 =~ "c = true"
+        Operation.copy_attributes(op0, term, except: [:a, :b])
+        assert MLIR.to_string(term) =~ "c = true"
+      end)
+    end)
+  end
+
+  test "Changeset accepts shorthand result types and attribute literals" do
+    alias Beaver.Changeset
+    alias Beaver.MLIR.Location
+
+    Context.with_context(fn ctx ->
+      loc = Location.unknown(ctx: ctx)
+
+      op =
+        %Changeset{name: "arith.constant", location: loc}
+        |> Changeset.add_argument(value: {:i64, 99})
+        |> Changeset.add_argument(tag: {:string, "lit"}, marker: :unit, enabled: true)
+        |> Changeset.add_argument(callee: {:symbol, "target_fn"}, segs: {:dense_i64, [2, 4]})
+        |> Changeset.add_result(:i64)
+        |> Operation.create()
+
+      try do
+        text = MLIR.to_string(op, generic: true)
+
+        for expected <- [
+              "99 : i64",
+              ~s(tag = "lit"),
+              "marker",
+              "enabled = true",
+              "callee = @target_fn",
+              "array<i64: 2, 4>"
+            ] do
+          assert text =~ expected
+        end
+      after
+        Operation.destroy(op)
+      end
+    end)
+  end
 end

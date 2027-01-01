@@ -362,6 +362,192 @@ defmodule Beaver.MLIR.ConversionPlanTest do
     MLIR.Module.destroy(empty_module)
   end
 
+  test "TypeConverter recursive conversion map rewrites nested composite types", %{ctx: ctx} do
+    alias Beaver.MLIR.TypeConverter
+
+    TypeConverter.with(fn converter ->
+      TypeConverter.add_conversion_map(converter, [Type.i32(ctx: ctx)], Type.i64(ctx: ctx), recursive: true)
+
+      {:ok, converted_struct} =
+        TypeConverter.convert(converter, Type.get("!llvm.struct<(i32, !llvm.array<2 x i32>)>", ctx: ctx))
+
+      assert MLIR.to_string(converted_struct) == "!llvm.struct<(i64, array<2 x i64>)>"
+
+      {:ok, converted_fn} =
+        TypeConverter.convert(converter, Type.get("(i32, memref<4xi32>) -> (i32, vector<2xi32>)", ctx: ctx))
+
+      assert MLIR.to_string(converted_fn) == "(i64, memref<4xi64>) -> (i64, vector<2xi64>)"
+    end)
+  end
+
+  test "Plan.add_structural_type_conversions converts func, cf, and scf signatures and control flow with 0 callbacks",
+       %{ctx: ctx} do
+    alias Beaver.Pattern.Native.Program
+
+    Context.allow_unregistered_dialects(ctx)
+
+    plan =
+      Plan.new(mode: :full)
+      |> Plan.add_legal_dialects(~w(builtin arith))
+      |> Plan.add_illegal_op("custom.Wrap")
+      |> Plan.add_conversion_map(["i32"], "i64", recursive: true)
+      |> Plan.add_structural_type_conversions([:func, :cf, :scf])
+      |> Plan.add_pattern(Program.new("custom.Wrap", rewrite: {:operand, 0}), version: "1.0")
+
+    ir =
+      "module {\n  func.func private @helper(i32) -> i32\n" <>
+        "  func.func @branch_and_if(%cond: i1, %x: i32) -> i32 {\n    %0 = scf.if %cond -> (i32) {\n      %wrapped = \"custom.Wrap\"(%x) : (i32) -> i32\n      scf.yield %wrapped : i32\n    } else {\n      %called = func.call @helper(%x) : (i32) -> i32\n      scf.yield %called : i32\n    }\n    cf.br ^bb1(%0 : i32)\n  ^bb1(%merged: i32):\n    return %merged : i32\n  }\n}\n"
+
+    MLIR.Module.with_module(ir, [ctx: ctx], fn module ->
+      assert {{:ok, ^module, []}, receipt} = Plan.profile(plan, module)
+      assert receipt["beam"]["callback_count"] == 0
+      assert MLIR.verify!(module)
+      rendered = MLIR.to_string(module)
+      assert rendered =~ "func.func private @helper(i64) -> i64"
+      assert rendered =~ "func.func @branch_and_if(%arg0: i1, %arg1: i64) -> i64"
+      assert rendered =~ "scf.if %arg0 -> (i64)" and rendered =~ "cf.br ^bb1(%0 : i64)"
+      refute rendered =~ "custom.Wrap"
+    end)
+  end
+
+  test "lowers C ABI aggregate calls with zero BEAM callbacks", %{ctx: ctx} do
+    Context.allow_unregistered_dialects(ctx)
+
+    plan =
+      Plan.new(mode: :full)
+      |> Plan.add_legal_dialects(~w(builtin llvm))
+      |> Plan.add_illegal_dialect("guest_abi")
+      |> Plan.add_c_abi_call_pattern("guest_abi.value_add", "llvm.call",
+        callee: "@guest_c_value_add",
+        return_type: "i32",
+        params: [{:in, "i64"}, {:aggregate, "i64"}, {:aggregate, "i64"}, {:out, "i64"}],
+        version: "1.0"
+      )
+
+    ir =
+      "module {\n  llvm.func @caller(%rt: i64, %lhs: i64, %rhs: i64) -> i64 {\n    %status, %out = \"guest_abi.value_add\"(%rt, %lhs, %rhs) : (i64, i64, i64) -> (i32, i64)\n    llvm.return %out : i64\n  }\n}\n"
+
+    MLIR.Module.with_module(ir, [ctx: ctx], fn module ->
+      assert {{:ok, ^module, []}, receipt} = Plan.profile(plan, module)
+      assert receipt["beam"]["callback_count"] == 0
+      assert MLIR.verify!(module)
+      ir_text = MLIR.to_string(module)
+      assert ir_text =~ "llvm.func @guest_c_value_add(i64, !llvm.ptr, !llvm.ptr, !llvm.ptr) -> i32"
+      assert ir_text =~ "llvm.intr.stacksave" and ir_text =~ "llvm.alloca" and ir_text =~ "llvm.store"
+
+      assert ir_text =~ "llvm.call @guest_c_value_add" and ir_text =~ "llvm.load" and
+               ir_text =~ "llvm.intr.stackrestore"
+
+      refute ir_text =~ "guest_abi.value_add"
+    end)
+  end
+
+  test "RewriterBase emit, scf_if, pack_struct, unpack_struct, and SymbolTable.ensure_declaration!", %{ctx: ctx} do
+    alias Beaver.MLIR.{Module, RewriterBase, SymbolTable}
+    alias Beaver.MLIR.ConversionPatternRewriter, as: CPR
+
+    Context.allow_unregistered_dialects(ctx)
+
+    plan =
+      Plan.new(mode: :partial)
+      |> Plan.add_legal_dialects(["builtin", "func", "arith", "scf", "llvm"])
+      |> Plan.add_illegal_op("demo.select_and_roundtrip")
+      |> Plan.add_conversion_pattern("demo.select_and_roundtrip", fn op, [cond_v, a_v, b_v], rw ->
+        helper_ref =
+          SymbolTable.ensure_declaration!(op, "ext_helper", "(i64) -> i64", op: "func.func", visibility: "private")
+
+        assert MLIR.to_string(helper_ref) =~ "func.func private @ext_helper(i64) -> i64"
+
+        assert_raise ArgumentError, ~r/already declared with incompatible function_type/, fn ->
+          SymbolTable.ensure_declaration!(op, "ext_helper", "(i32) -> i32", op: "func.func", verify_type: true)
+        end
+
+        then_branch = fn rw, loc -> [CPR.emit(rw, loc, "arith.addi", [a_v, a_v], [:i64])] end
+
+        else_branch = fn rw, loc ->
+          c10 = CPR.emit(rw, loc, "arith.constant", [value: {:i64, 10}], [:i64])
+          [CPR.emit(rw, loc, "arith.addi", [b_v, c10], [:i64])]
+        end
+
+        [selected] = CPR.scf_if(rw, op, cond_v, [:i64], then_branch, else_branch)
+        tag = RewriterBase.emit(rw, op, "arith.constant", [value: {:i32, 7}], [:i32])
+        struct_ty = "!llvm.struct<(i64, i32)>"
+        packed = CPR.pack_struct(rw, op, struct_ty, [selected, tag])
+        [unpacked_val, _unpacked_tag] = CPR.unpack_struct(rw, op, packed, 2)
+        CPR.replace_op(rw, op, [unpacked_val])
+        :ok
+      end)
+
+    ir =
+      "module {\n  func.func @run(%flag: i1, %a: i64, %b: i64) -> i64 {\n    %r = \"demo.select_and_roundtrip\"(%flag, %a, %b) : (i1, i64, i64) -> i64\n    return %r : i64\n  }\n}\n"
+
+    Module.with_module(ctx, ir, fn mod ->
+      assert {:ok, ^mod, []} = Plan.run(plan, mod)
+      assert MLIR.verify!(mod)
+      rendered = MLIR.to_string(mod)
+
+      for expected <- ["func.func private @ext_helper(i64) -> i64", "scf.if", "llvm.insertvalue", "llvm.extractvalue"] do
+        assert rendered =~ expected
+      end
+
+      refute rendered =~ "demo.select_and_roundtrip"
+    end)
+  end
+
+  test "multi-root 4-arity conversion callback, Plan.finish residual cast detection, and c_abi_call verify_declaration",
+       %{ctx: ctx} do
+    alias Beaver.MLIR.{Module, TypeConverter}
+    alias Beaver.MLIR.ConversionPatternRewriter, as: CPR
+
+    Context.allow_unregistered_dialects(ctx)
+
+    plan =
+      Plan.new(mode: :partial)
+      |> Plan.add_legal_dialects(["builtin", "func", "arith"])
+      |> Plan.add_illegal_ops(["my.double_a", "my.double_b"])
+      |> Plan.add_conversion_map(["i32"], "i64")
+      |> Plan.add_structural_type_conversions([:func])
+      |> Plan.add_conversion_pattern(["my.double_a", "my.double_b"], fn op, [v], rw, converter ->
+        [orig_res_ty] = Operation.result_types(op)
+        target_ty = TypeConverter.convert!(converter, orig_res_ty)
+        sum = CPR.emit(rw, op, "arith.addi", [v, v], [target_ty])
+        CPR.replace_op(rw, op, [sum])
+        :ok
+      end)
+
+    ir =
+      "module {\n  func.func @calc(%x: i32) -> i32 {\n    %0 = \"my.double_a\"(%x) : (i32) -> i32\n    %1 = \"my.double_b\"(%0) : (i32) -> i32\n    return %1 : i32\n  }\n}\n"
+
+    Module.with_module(ctx, ir, fn mod ->
+      assert ^mod = Plan.finish!(plan, mod)
+      assert MLIR.to_string(mod) =~ "func.func @calc(%arg0: i64) -> i64"
+    end)
+
+    residual_ir =
+      "module {\n  func.func @leftover(%x: i32) -> i64 {\n    %c = builtin.unrealized_conversion_cast %x : i32 to i64\n    return %c : i64\n  }\n}\n"
+
+    Module.with_module(ctx, residual_ir, fn mod ->
+      assert {:error, msg} = Plan.finish(Plan.new(mode: :partial), mod)
+      assert msg =~ "residual builtin.unrealized_conversion_cast"
+    end)
+
+    abi_plan =
+      Plan.new(mode: :full)
+      |> Plan.add_legal_dialects(["builtin", "llvm"])
+      |> Plan.add_illegal_dialect("ext")
+      |> Plan.add_c_abi_call_pattern("ext.op", "llvm.call",
+        callee: "@runtime_fn",
+        return_type: "i32",
+        params: [{:in, "i64"}],
+        verify_declaration: true
+      )
+
+    mismatch_ir =
+      "module {\n  llvm.func @runtime_fn(!llvm.ptr) -> i64\n  llvm.func @entry(%x: i64) -> i32 {\n    %s = \"ext.op\"(%x) : (i64) -> i32\n    llvm.return %s : i32\n  }\n}\n"
+
+    Module.with_module(ctx, mismatch_ir, fn mod -> assert {:error, _diagnostics} = Plan.run(abi_plan, mod) end)
+  end
+
   defp add_lifetime_probe(plan, opts \\ []) do
     Plan.add_conversion_pattern(
       plan,

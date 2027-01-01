@@ -51,4 +51,13 @@ defmodule SymbolTableTest do
       end)
     end)
   end
+
+  test "SymbolTable.ensure_declaration! idempotently inserts external function declarations", %{ctx: ctx} do
+    MLIR.Module.with_module("module {}", [ctx: ctx], fn module ->
+      decl1 = MLIR.SymbolTable.ensure_declaration!(module, "@ext_fn", "(i64) -> i32")
+      decl2 = MLIR.SymbolTable.ensure_declaration!(module, "ext_fn", "(i64) -> i32")
+      assert MLIR.equal?(decl1, decl2)
+      assert MLIR.to_string(module) =~ "func.func private @ext_fn(i64) -> i32"
+    end)
+  end
 end

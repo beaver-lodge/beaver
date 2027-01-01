@@ -88,3 +88,15 @@ The printed function contains `tosa.sub` instead of `tosa.add`. For rewrites
 that need arbitrary Elixir checks or callback state, see
 [native rewrite patterns](native-rewrite-patterns.md). For coordinated type
 and operation lowering, see [dialect conversion](dialect-conversion.md).
+
+## CFG analysis and fixpoint pass composition
+
+When authoring custom MLIR passes in Elixir, two additional helpers complement
+`Beaver.Composer`:
+
+- `Beaver.MLIR.CFG` builds CFG / RPO / Cooper-Harvey-Kennedy dominator trees,
+  natural loop detection, backward liveness, and forward dataflow directly over
+  live MLIR `Region` and `Block` handles.
+- `Beaver.MLIR.Pass.Fixpoint` iterates a pass pipeline or transformation callback
+  until the module's canonical IR fingerprint reaches a fixpoint (with an
+  explicit iteration cap to prevent non-termination).

@@ -29,4 +29,22 @@ defmodule WalkerTest do
       assert {:halted, :stopped} = resume.({:halt, :stopped})
     end
   end
+
+  test "Walker.find_ops filters by name, set, and predicate with exclude_root", %{ctx: ctx} do
+    alias Beaver.MLIR.{Module, Operation}
+    alias Beaver.Walker
+
+    ir =
+      "module {\n  func.func @f(%a: i64, %b: i64) -> i64 {\n    %c = arith.constant 5 : i64\n    %s = arith.addi %a, %b : i64\n    %m = arith.muli %s, %c : i64\n    return %m : i64\n  }\n}\n"
+
+    Module.with_module(ctx, ir, fn mod ->
+      assert length(Walker.find_ops(mod, "arith.addi")) == 1
+      assert length(Walker.find_ops(mod, ["arith.addi", "arith.muli"])) == 2
+      [func_op] = Walker.find_ops(mod, "func.func")
+      refute Enum.any?(Walker.find_ops(func_op, :all, exclude_root: true), &(Operation.name(&1) == "func.func"))
+      assert Enum.any?(Walker.find_ops(func_op, :all, exclude_root: false), &(Operation.name(&1) == "func.func"))
+      arith_ops = Walker.find_ops(func_op, fn op -> String.starts_with?(Operation.name(op), "arith.") end)
+      assert length(arith_ops) == 3
+    end)
+  end
 end
