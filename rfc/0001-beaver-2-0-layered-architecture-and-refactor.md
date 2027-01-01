@@ -5,16 +5,16 @@
 - **状态**：In Review
 - **相关仓库**：`beaver`（基线 `8bd3a606`）
 - **相关文档**：[Audit 0001（Batata 弃用 Beaver 复盘与全仓架构审计）](audit/0001-batata-migration-postmortem-and-codebase-audit.md)、[`guides/architecture.md`](../guides/architecture.md)
-- **相关 PR / Issue**：待补充
+- **相关 PR / Issue**：[#809](https://github.com/beaver-lodge/beaver/pull/809)（后续按 Stacked PR 依次推进 Phase 1 / Phase 2 / Phase 3）
 
 ---
 
 ## 1. 背景与问题
 
-[Audit 0001](audit/0001-batata-migration-postmortem-and-codebase-audit.md) 完整复盘了 Batata 从重度依赖 Beaver 到最终分两步彻底移除 Sluice/Beaver 的过程，并核实了 `beaver@8bd3a606` 的现状（236 个核心源码文件、33,765 行代码）。核心矛盾集中在 4 点：
+[Audit 0001](audit/0001-batata-migration-postmortem-and-codebase-audit.md) 完整复盘了 Batata 从重度依赖 Beaver 到最终分两步彻底移除 Sluice/Beaver 的过程，并核实了 `beaver@8bd3a606` 的现状（237 个核心源码文件、33,783 行代码）。核心矛盾集中在 4 点：
 
 1. **宿主与后端双重锁死**：Beaver 将 Elixir/BEAM NIF、MLIR C++ 运行时与单一预编译 `llvm/eudsl` 提交（`native-deps.json`）捆绑为单一强耦合单体。不想引入 BEAM 或不想引入 300MB+ 锁版本 MLIR 的下游根本无法按需复用。
-2. **细粒度跨边界 FFI 带来不可逆的复杂度膨胀**：为把 2,200+ 个 MLIR C API 与 C++ 回调暴露给 Elixir，项目叠加了 **5 套构建/代码生成链路**（Mix + `elixir_make` + CMake + Zig `addTranslateC` + `clang -ast-dump=json`/Elixir 双向脚本 + Kinda）以及 `ir_fast.zig`、`IRBatch`、`callback_bridge.zig` 等大量修补代码，仍无法避免手动析构顺序与进程内崩溃风险（`erl_crash.dump`）。
+2. **细粒度跨边界 FFI 带来不可逆的复杂度膨胀**：为把 2,154 个 MLIR C API 与 C++ 回调暴露给 Elixir，项目叠加了 **5 套构建/代码生成链路**（Mix + `elixir_make` + CMake + Zig `addTranslateC` + `clang -ast-dump=json`/Elixir 双向脚本 + Kinda）以及 `ir_fast.zig`、`IRBatch`、`callback_bridge.zig` 等大量修补代码，仍无法避免手动析构顺序与进程内崩溃风险（`erl_crash.dump`）。
 3. **高价值原语被埋在重壳之下**：编译器真正高频复用的能力——内存 SSA/CFG 图、Dataflow、Safepoint 协程降级、多目标 ABI/BitPack 单一事实源（带确定性哈希指纹）——本来**完全不需要 `MlirContext`**，目前却强依赖 MLIR C++ 才能使用。
 4. **没有发挥 BEAM 真正的比较优势**：拿 BEAM 去做数万条底层 IR 节点遍历是扬短避长；BEAM/OTP 真正无敌的战场是**分布式自动调优调度、超时/OOM 故障隔离、交互式 Livebook 探索与 AI Agent 闭环编排**。
 
@@ -27,12 +27,12 @@
 - **目标**：
   - **彻底分层解耦**：拆分出零 LLVM/MLIR 依赖、零 BEAM 依赖的原生核心层 `beaver-core`（L1），让 CPU 轻后端 `beaver-llvm-lite`（L2a）与 GPU/Tensor/MLIR 后端 `beaver-mlir`（L2b）按需插拔。
   - **消灭跨版本 LLVM 分发噩梦**：L2a 采用纯 `dlopen(libLLVM 18..24)`，零编译期 LLVM 头文件与 rpath 耦合，支持直接从 L1 文本 `.ll` 原生线程池并发发射 `.o` / JIT。
-  - **用粗粒度协议取代细粒度 NIF 与双向回调**：以紧凑 Binary IR 批量往返、声明式 Pipeline/Rewrite 规范和 `< 40` 个稳定 C ABI 入口，彻底取代 2,200+ C API 反射与 `callback_bridge`。
+  - **用粗粒度协议取代细粒度 NIF 与双向回调**：以紧凑 Binary IR 批量往返、声明式 Pipeline/Rewrite 规范和 `<= 40` 个稳定 C ABI 入口，彻底取代 2,154 项 C API 反射与 `callback_bridge`。
   - **收敛构建体系与消除内存/崩溃隐患**：将 5 套混合构建链收敛为单一原生构建；L1 采用 Arena/索引句柄（无裸指针悬空、无手动 `destroy` 顺序要求）；L2 后端原生支持同协议 Out-of-proc Worker 进程隔离。
   - **重新锚定 Elixir 旗舰价值**：Elixir 层瘦身至 `< 5,000` 行，专注优雅的宏 DSL、多目标 Kernel ABI 契约、Livebook 工作台，以及基于 OTP 的分布式 GPU/Triton/Transform 自动调优与 AI-Native 结构化编译反馈。
 
 - **非目标（明确不做）**：
-  - **不再试图 1:1 暴露全部上游 MLIR C API**：需要逐行调 C++ MLIR 内部接口的研究场景应直接使用上游 C++/Python 绑定，不再由 Beaver 承担 2,200+ 符号的跨语言维护成本。
+  - **不再试图 1:1 暴露全部上游 MLIR C API**：需要逐行调 C++ MLIR 内部接口的研究场景应直接使用上游 C++/Python 绑定，不再由 Beaver 承担 2,154 项符号的跨语言维护成本。
   - **不再支持 C++ Pass 同步重入回调 Elixir 进程**：彻底废弃 `Beaver.MLIR.CallbackServer` / `callback_bridge.zig` 模式。
   - **不强求为通用 CPU 编程语言做“全量 MLIR 后端”**：CPU 通用编译默认走 `beaver-core → beaver-llvm-lite`，MLIR 明确聚焦于多维张量、GPU（CUDA/Triton）、Transform Schedule 自动调优与硬件综合等领域。
   - **不以大爆炸重写阻断主干**：所有改造分 3 个独立可验收阶段推进，每阶段都有清晰回退边界。
@@ -55,7 +55,7 @@ flowchart TB
     WIRE["< 40 个稳定 C ABI 入口 / 同协议 Out-of-proc Worker（stdin/stdout 或 UDS）"]
   end
 
-  subgraph L1["L1 · beaver-core（纯原生单一语言 · 零 LLVM/MLIR/BEAM 依赖）"]
+  subgraph L1["L1 · beaver-core（MoonBit 原生单一语言 · 零 LLVM/MLIR/BEAM 依赖）"]
     IR["Arena 索引化 SSA/Region IR（u32 句柄，零悬空指针）"]
     ANA["通用分析与变换：CFG/Dominance · Dataflow · Safepoint · StructLayout/BitPack · 可选 E-Graph"]
     SER["互操作编解码：Binary IR ↔ MLIR Text ↔ LLVM .ll"]
@@ -76,14 +76,14 @@ flowchart TB
 
 ### 3.2 四项核心设计决策
 
-#### 决策 A：`beaver-core`（L1）——零外部依赖的 Arena 化原生中台
-- **实现语言选型**：统一为**单一原生系统语言**（优先 **Rust** 或 **MoonBit**，两者均原生支持 `native` 静态库/C ABI + `wasm`/`wasm-gc` 目标、零手动 `free` 崩溃风险且单工具链闭环；若团队选择保留 Zig，须同样遵守零 CMake、零 `translate-c` 全量反射、零 `Kinda` 的硬边界）。
+#### 决策 A：`beaver-core`（L1）——基于 MoonBit 的零外部依赖 Arena 化原生中台
+- **实现语言选型（已定案：MoonBit）**：统一采用 **MoonBit**（`moon` / `moonc`）实现 `core/`（`beaver-core`）。MoonBit 单一工具链同时产出零 LLVM/零 BEAM 依赖的 `native` 产物（独立 CLI / 常驻 Worker / 通过 `native-stub` 暴露 `<= 40` 个稳定 C ABI）以及 `wasm` / `wasm-gc` 产物（供浏览器 IR Studio 与沙箱 Verifier 使用），具备代数数据类型、模式匹配、极快增量编译速度与无手动 `free` 崩溃风险，且与下游 `batata/compilers/btt.mbt` 技术栈直接对齐。
 - **句柄与内存模型**：
   - 废除把 `MlirContext` / `MlirModule` / `MlirOperation` 裸指针跨语言传递的做法；
   - IR 内部使用基于 Arena 的强类型整数索引（`FuncId(u32)`、`BlockId(u32)`、`OpId(u32)`、`ValId(u32)`），整个 `Module` 一次分配、一次释放，彻底消灭 *“先删 Module 再删 Context”* 的生命周期陷阱。
 - **内置高价值原语（吸收 `beaver` 历史积累与 `batata/typed_macro` 经验）**：
   1. **`abi` 模块**：声明式 `StructLayout` / `BitPackSpec` / `KernelAbiSpec` 作为 Single Source of Truth，产出确定性 64-bit FNV-1a ABI 指纹，并同步生成 LLVM IR、C11、Elixir、JS/WASM、Metal/CUDA 侧的打包/解包与签名校验代码；
-  2. **`ssa` + `dataflow` + `safepoint` 模块**：脱离 MLIR 独立运行的通用 CFG/支配树、前向抽象解释与后向活跃度分析、协程/抢占安全点拆解（替代现存 1,141 行 `BeaverAnalysis.cpp` + 323 行 `safepoint.ex` 的跨语言耦合实现）；
+  2. **`ssa` + `dataflow` + `safepoint` 模块**：脱离 MLIR 独立运行的通用 CFG/支配树、前向抽象解释与后向活跃度分析、协程/抢占安全点拆解（替代现存 1,141 行 `BeaverAnalysis.cpp` + 606 行 `safepoint.ex` 的跨语言耦合实现）；
   3. **`diagnostics` 模块**：所有校验错误、Pass 耗时、代码体积归因统一输出结构化 JSON，天然可供人类、CI 与 AI Coding Agent 消费。
 
 #### 决策 B：粗粒度跨边界协议（消灭逐 Op NIF 与 `callback_bridge`）
@@ -107,7 +107,7 @@ flowchart TB
 #### 决策 C：`beaver-llvm-lite`（L2a）——零头文件 `dlopen(libLLVM 18..24)`
 - 直接复刻经 Batata 生产验证的便携式动态加载模式：
   - 仅需 ~800–1,000 行纯 C/原生桥接代码，不依赖编译期 LLVM 头文件，不硬编码 `rpath`；
-  - 运行期按 `BEAVER_LLVM_LIB` → `LLVM_PREFIX` → 系统标准路径依次 `dlopen` `libLLVM`（兼容 LLVM 18–24），动态绑定约 30 个稳定 LLVM-C 符号（`LLVMParseIRInContext2`、`LLVMRunPasses`、`LLVMTargetMachineEmitToFile` 等）；
+  - 运行期按 `BEAVER_LLVM_LIB` → `LLVM_PREFIX` → 系统标准路径依次 `dlopen` `libLLVM`（兼容 LLVM 18–24），动态绑定约 30 个稳定 LLVM-C 符号（`LLVMParseIRInContext2`、`LLVMRunPasses`、`LLVMTargetMachineEmitToFile` 等）；**若显式传入 `BEAVER_LLVM_LIB` 但路径不存在或库损坏，必须立即返回结构化诊断错误而非静默回退到系统默认库**；
   - 支持多模块 LPT 负载均衡分片与原生线程池并行发射 PIC `.o`，且不强制链接 `NVPTX`。
 - 由此实现：**`mix deps.get && mix test` 在零 LLVM 环境下也能全绿通过 L1**；安装任意系统 LLVM（如 `brew install llvm` 或 `apt install libllvm-20`）即可直接启用 L2a，无需下载 300MB 锁提交预编译包。
 
@@ -121,18 +121,18 @@ flowchart TB
 
 | 动作 | 涉及路径（相对仓库根） | 说明 |
 | --- | --- | --- |
-| **新建（L1）** | `core/`（`beaver-core` 原生工作区） | Arena IR、`abi`、`ssa`、`dataflow`、`safepoint`、`bvir`、`wasm_api` |
+| **新建（L1）** | `core/`（MoonBit `beaver-core` 原生工作区） | Arena IR、`abi`、`ssa`、`dataflow`、`safepoint`、`bvir`、`wasm_api` |
 | **新建（L2a）** | `backends/llvm-lite/` | 便携 `dlopen(libLLVM 18..24)` 桥接与并行 `.o` 发射器 |
 | **拆分独立包（L2b）** | `backends/mlir/`（迁移自 `triton*`、`cuda*`、`transform*`、`dialect/*`、`BeaverGPU.cpp`） | 独立发布为可选包 `beaver_mlir`，粗粒度接口，支持 Worker 隔离 |
 | **大幅瘦身保留（L3）** | `lib/beaver.ex`、`env.ex`、`ssa.ex`、`sigils.ex`、`build/*`、`parallel.ex` | 目标 `< 5,000` 行，去除裸指针封装，增加 OTP Autotuner 与 Worker 管理 |
 | **Phase 1 冻结、Phase 2–3 删除** | `lib/beaver/mlir/capi*.ex`、`native/tools/capi/*`、`native/src/ir_fast.zig`、`native/src/callback_bridge*.zig`、`lib/beaver/mlir/callback_server.ex`、`external_interface.ex`、`external_pass.ex`、`Kinda` 依赖、`native/CMakeLists.txt`（从默认核心移除） | 预计净削减 **> 18,000 行** 胶水与构建代码 |
 
-### 3.4 三阶段渐进实施路线图
+### 3.4 三阶段渐进实施路线图（Stacked PR 推进）
 
 | 阶段 | 核心交付物 | 风险控制与兼容策略 |
 | --- | --- | --- |
-| **Phase 1 · 止血与解耦** | 1. 落地 `backends/llvm-lite/`（`dlopen(libLLVM 18..24)` + 文本 `.ll` 并行 `.o`）；<br>2. 在现有仓库冻结 `capi*` 与 `callback_bridge`（标记 deprecated，不再接受新细粒度包装）；<br>3. 为现有 `Beaver.Build` 增加 Out-of-proc Worker 隔离模式。 | 既有 `0.4.x` API 保持可用；新老 LLVM 发射路径通过配置开关并存对照，出现回退一键切回。 |
-| **Phase 2 · 核心下沉与构建收敛** | 1. 落地零依赖原生 `beaver-core`（Arena IR + `abi` + `ssa`/`dataflow`/`safepoint` + `BVIR1` 编解码 + WASM 目标）；<br>2. Elixir 宏 DSL（`mlir do ... >>> ...`）接入 `BVIR1` 批量提交；<br>3. 移除默认核心对 `Kinda`、`CMake`、`clang -ast-dump` 环形脚本与预编译 `llvm/eudsl` 的强制依赖。 | 用现有 `test/sluice_driven_refactoring_test.exs`、`ssa_schema_test.exs`、`cfg_and_pass_infra_test.exs` 作为语义等价回归基准。 |
+| **Phase 1 · 止血与解耦** | 1. 落地 `backends/llvm-lite/`（零头文件 C `dlopen(libLLVM 18..24)` + 文本 `.ll` 并行 `.o` 发射器 + `Beaver.LLVM.Lite` Elixir 封装）；<br>2. 在现有仓库冻结 `capi*`（2,154 项 `nif_decls` 上限）与 `callback_bridge`（通过自动化 CI 冻结护栏测试与文档/元数据标记，不破坏 `--warnings-as-errors`，不再接受新细粒度包装）；<br>3. 为 `Beaver.Build` / 编译执行增加 Out-of-proc Worker 隔离模式（进程级崩溃隔离 + 真实 `SIGKILL` 超时回收）。 | 既有 `0.4.x` API 保持可用且 CI `--warnings-as-errors` 全绿；新老 LLVM 发射路径通过配置开关并存对照，出现回退一键切回。 |
+| **Phase 2 · MoonBit 核心下沉与构建收敛** | 1. 落地零依赖 MoonBit 原生 `core/`（`beaver-core`：Arena IR + `abi` FNV-1a 指纹 + `ssa`/`dataflow`/`safepoint` + `BVIR1` 编解码 + `<= 40` 稳定 C ABI + `wasm`/`wasm-gc` 目标）；<br>2. Elixir 宏 DSL（`mlir do ... >>> ...`）与 `Beaver.Core` 接入 `BVIR1` 批量提交与 MoonBit Worker/C ABI；<br>3. 脱离默认核心对 `Kinda`、`CMake`、`clang -ast-dump` 环形脚本与预编译 `llvm/eudsl` 的强制依赖（保留可选兼容开关）。 | 用现有 `test/sluice_driven_refactoring_test.exs`、`ssa_schema_test.exs`、`cfg_and_pass_infra_test.exs` 作为语义等价回归基准；干净无 LLVM 环境跑全量 MoonBit L1 测试 < 15 秒。 |
 | **Phase 3 · 生态收口与 2.0 发布** | 1. 将 MLIR/Triton/CUDA/Transform 迁入独立可选包 `beaver_mlir`（走同一 `BVIR1` + Worker 契约）；<br>2. 删除已废弃的细粒度 `capi*` 与 `callback_bridge`；<br>3. 交付 OTP 分布式 Autotuning 指南、多目标 Kernel ABI 示例与浏览器 WASM IR Studio，发布 `Beaver 2.0`。 | 旧版 `0.4.x` 保持维护分支供存量细粒度 C-API 用户停泊，升级文档提供逐模块迁移对照表。 |
 
 ---
@@ -140,8 +140,8 @@ flowchart TB
 ## 4. 复杂度、安全与兼容性评估
 
 - **代码与构建复杂度**：
-  - 核心构建链路从 **5 套（Mix + `elixir_make` + CMake + Zig `translate-c`/AST-dump + Kinda）收敛为 1 套原生构建 + 薄 Mix 集成**；
-  - 默认核心（L1 + L2a + L3）代码量目标从当前的 **33,765 行** 压降至 **12,000 行以内**（其中 Elixir 侧 `< 5,000` 行），删除约 18,000+ 行 C-API 反射与 NIF 边界补丁代码。
+  - 核心构建链路从 **5 套（Mix + `elixir_make` + CMake + Zig `translate-c`/AST-dump + Kinda）收敛为 1 套 MoonBit 原生构建 + 薄 Mix 集成**；
+  - 默认核心（L1 + L2a + L3）代码量目标从当前的 **33,783 行** 压降至 **12,000 行以内**（其中 Elixir 侧 `< 5,000` 行），删除约 18,000+ 行 C-API 反射与 NIF 边界补丁代码。
 - **内存安全与崩溃隔离**：
   - L1 彻底消除裸指针跨语言传递与析构顺序依赖，杜绝 UAF / 双重释放；
   - L2a/L2b 的 Out-of-proc Worker 模式使 LLVM/MLIR/CUDA 的断言失败、段错误或 OOM 严格局限在子进程内，由 OTP `Supervisor` 捕获并转为结构化 `{:error, %Diagnostic{}}`，不再触发宿主机 `erl_crash.dump`；

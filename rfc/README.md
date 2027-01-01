@@ -12,7 +12,7 @@ Beaver 的架构设计提案（RFC）与系统性审计复盘目录，参考 [`m
 | 编号 | 标题 | 状态 | 备注 |
 | --- | --- | --- | --- |
 | `0000` | [RFC 模板](0000-template.md) | Template | 新增提案请从此模板复制 |
-| `0001` | [Beaver 2.0：分层解耦架构与彻底重构方案](0001-beaver-2-0-layered-architecture-and-refactor.md) | In Review | 核心下沉为零 LLVM 依赖原生层 `beaver-core`、`dlopen(libLLVM)` 轻后端、MLIR/GPU 按需插件化、废弃逐 Op NIF 与 `callback_bridge`、构建链收敛与三阶段迁移 |
+| `0001` | [Beaver 2.0：分层解耦架构与彻底重构方案](0001-beaver-2-0-layered-architecture-and-refactor.md) | In Review | 核心以 **MoonBit** 下沉为零 LLVM 依赖原生层 `beaver-core`、`dlopen(libLLVM 18..24)` 轻后端、MLIR/GPU 按需插件化、冻结并废弃 2,154 项细粒度 C API 与 `callback_bridge`、构建链收敛与三阶段 Stacked PR 迁移 |
 
 ## 审计报告（Audit）
 
@@ -20,7 +20,7 @@ Beaver 的架构设计提案（RFC）与系统性审计复盘目录，参考 [`m
 
 | 编号 | 标题 | 基线 | 状态 | 备注 |
 | --- | --- | --- | --- | --- |
-| `0001` | [Batata 弃用 Beaver 复盘与 `beaver` 全仓架构审计](audit/0001-batata-migration-postmortem-and-codebase-audit.md) | `beaver@8bd3a606` · `batata@712bffa` | Audited | 复盘 Batata 两阶段弃用过程、6 条结构性病因，以及 236 个源码文件 / 33,765 行模块的保留与裁撤清单 |
+| `0001` | [Batata 弃用 Beaver 复盘与 `beaver` 全仓架构审计](audit/0001-batata-migration-postmortem-and-codebase-audit.md) | `beaver@8bd3a606` · `batata@712bffa` | Audited | 复盘 Batata 两阶段弃用过程、6 条结构性病因，以及 237 个源码文件 / 33,783 行模块的保留与裁撤清单 |
 
 ## 提案流程
 

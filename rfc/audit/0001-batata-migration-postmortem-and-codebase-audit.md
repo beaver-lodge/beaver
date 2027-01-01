@@ -12,7 +12,7 @@
 
 Batata 曾是 Beaver 最重度、最贴近生产级的外部编译器下游（通过 `compilers/sluice` 基于 Beaver 构建 Elixir/Erlang 的 MLIR/LLVM 后端）。然而在 2026 年 12 月下旬的短短两周内，Batata 分两步彻底移除了 Sluice 与 Beaver，改用零 BEAM 依赖的原生 MoonBit SSA→LLVM 编译器（`compilers/btt.mbt` / `btt-cc`）。
 
-本审计基于 `beaver@8bd3a606` 与 `batata@712bffa` 的公开代码和 Git 提交记录，客观还原弃用过程、定位结构性病因，并对 Beaver 当前 **236 个核心源码文件 / 33,765 行代码** 做全量盘点，为 [RFC 0001](../0001-beaver-2-0-layered-architecture-and-refactor.md) 提供事实依据。
+本审计基于 `beaver@8bd3a606` 与 `batata@712bffa` 的公开代码和 Git 提交记录，客观还原弃用过程、定位结构性病因，并对 Beaver 当前 **237 个核心源码文件 / 33,783 行代码** 做全量盘点，为 [RFC 0001](../0001-beaver-2-0-layered-architecture-and-refactor.md) 提供事实依据。
 
 ---
 
@@ -21,7 +21,7 @@ Batata 曾是 Beaver 最重度、最贴近生产级的外部编译器下游（�
 | 日期 | 仓库与提交 | 关键动作 | 暴露出的架构信号 |
 | --- | --- | --- | --- |
 | 2026-11-06 | `beaver@4d59550c`（`#784`） | 曾将核心压缩至 19,995 行，清理未用编排层 | 团队已意识到绑定层膨胀风险 |
-| 2026-11-13 ~ 12-16 | `beaver@aad93688`（`#804`）、`ecfb5e56`（`#807`）、`8bd3a606`（`#808`） | 为支撑 Sluice 性能与稳定性，连续补入 `IRBatch`、`ir_fast.zig`（663 行）、`BeaverLLVMIR.cpp`（836 行）、`BeaverAnalysis.cpp`（1,141 行）、`Safepoint`、`StructLayout`、`Parallel` | **源码总规模反弹至 33,765 行（+69%）**；为了绕开 NIF 边界和 Elixir 性能瓶颈，大量逻辑被迫不断下沉为定制 C++/Zig 补丁 |
+| 2026-11-13 ~ 12-16 | `beaver@aad93688`（`#804`）、`ecfb5e56`（`#807`）、`8bd3a606`（`#808`） | 为支撑 Sluice 性能与稳定性，连续补入 `IRBatch`、`ir_fast.zig`（663 行）、`BeaverLLVMIR.cpp`（836 行）、`BeaverAnalysis.cpp`（1,141 行）、`Safepoint`（606 行）、`StructLayout`、`Parallel` | **源码总规模反弹至 33,783 行（+69%）**；为了绕开 NIF 边界和 Elixir 性能瓶颈，大量逻辑被迫不断下沉为定制 C++/Zig 补丁 |
 | 2026-12-16 | `batata@16eec6b` | Sluice 将恢复展开与 SSA 支配修复委托给 `Beaver.MLIR.Safepoint` | Beaver/Sluice 紧耦合达到顶峰 |
 | 2026-12-18 | `batata@53d41b0` | Sluice 在 `:dev` 路径新增 `Sluice.Guest.DevLLVM`（734 行直接发射文本 `.ll`）和 `FastBuilder`（绕开 `IRBatch.Builder`） | **第一阶段弃用**：仅隔 48 小时，下游主动跳过 MLIR 构图、5 个 Dialect Conversion Pass 与 `translateModuleToLLVMIR`，MLIR 价值在该路径归零 |
 | 2026-12-28 | `batata@20a4bfc` → `3cfc62e` | 新增 MoonBit `btt-cc`（9,182 行起步）与零依赖 `batata/typed_macro`，同日删除 **38,137 行** `compilers/sluice` | **第二阶段弃用**：彻底斩断对 BEAM、Sluice、Beaver 与 MLIR 的全部依赖，改用 813 行纯 C `dlopen(libLLVM 18..24)` 发射 `.o` |
@@ -31,7 +31,7 @@ Batata 曾是 Beaver 最重度、最贴近生产级的外部编译器下游（�
 ## 3. 导致下游放弃的 6 条结构性病因
 
 ### 病因 1：宿主强绑定悖论（Zero-BEAM 目标 vs BEAM NIF 强制宿主）
-- Beaver 的全部运行入口绑定在 BEAM NIF 上，运行时同时依赖 `libBeaverNIF.so` + `libbeaver_core.dylib` + `libbeaver_callback_bridge.dylib` + `libMLIRBeaver.24.0.dylib`。
+- Beaver 的全部运行入口绑定在 BEAM NIF 上，运行时同时依赖 `libBeaverNIF.{so,dll}` + `libbeaver_core` + `libbeaver_callback_bridge` + `libMLIRBeaver` 多个动态库分区。
 - Batata 为在无 BEAM 环境下加载 Beaver，不得不在 `crates/btt-nif/src/lib.rs` 中自行实现 **978 行 OTP 28 `erl_nif` 2.17 ABI 仿真层**（含跨线程邮箱桥和资源引用计数），并依赖常驻 daemon 进程摊薄启动延迟。
 - 一旦下游要求独立单文件分发或非 BEAM 宿主（CLI / Rust / 浏览器 WASM），强绑定 BEAM 的工具包就会从助力变成最大架构阻力。
 
@@ -62,8 +62,8 @@ Batata 曾是 Beaver 最重度、最贴近生产级的外部编译器下游（�
 - [`native/src/callback_bridge.zig`](../../native/src/callback_bridge.zig)（334 行）与 [`lib/beaver/execution.ex`](../../lib/beaver/execution.ex) 通过 `enif_alloc_env` → `beam.send_advanced` → BEAM 进程 `receive` 实现 C++ Pass/Transform/MemoryEffects/Trait 反向调用 Elixir。
 - [`execution.ex`](../../lib/beaver/execution.ex#L45-L53) 注释直言：*“timing out does not cancel native work”*。在宿主机进程内执行 MLIR/LLVM 意味着任何断言失败、析构错序或内存耗尽都会直接击穿整个 BEAM VM（产生 `erl_crash.dump`）。
 
-### 病因 6：2,200+ 细粒度 C API 透传掩盖了编译器作者真正的高价值原语
-- Beaver 投入了极大复杂度去 1:1 反射庞大的 MLIR C API，但下游真正反复依赖并最终在 `batata/typed_macro` 中独立抽离的能力其实是：
+### 病因 6：2,154 项细粒度 C API 透传掩盖了编译器作者真正的高价值原语
+- Beaver 投入了极大复杂度去 1:1 反射庞大的 MLIR C API（`capi_manifest.json` 实测生成 **2,154 条** `nif_decls`），但下游真正反复依赖并最终在 `batata/typed_macro` 中独立抽离的能力其实是：
   1. **Single Source of Truth 的 ABI/StructLayout/BitPack 规范**（带确定性哈希指纹，多目标同步生成 Host/Device 绑定）；
   2. **零外部依赖的内存 SSA / CFG / Dataflow / Safepoint / E-Graph 图分析原语**；
   3. **按需选择后端**（CPU 场景直出 LLVM IR；GPU/张量场景才进入 MLIR/Triton）。
@@ -79,23 +79,23 @@ Batata 曾是 Beaver 最重度、最贴近生产级的外部编译器下游（�
 | `lib/**/*.ex(s)` | 169 | 23,149 | 68.6% | Elixir DSL、C API 封装、Dialect/Pass/Conversion/Slang/Build/IRBatch |
 | `native/src/*.zig` | 38 | 5,486 | 16.2% | Kinda NIF 桥、`ir_fast`、`conversion`、`ir_batch`、`callback_bridge` |
 | `native/lib/CAPI/*.cpp` | 11 | 3,932 | 11.6% | `BeaverAnalysis`（1,141）、`BeaverLLVMIR`（836）、`BeaverExecution`（785）等 |
-| `native/tools/*` | 4 | 654 | 1.9% | `gen_header.exs`、`gen_manifest.exs`、`ods-extract` |
+| `native/tools/*` | 5 | 672 | 2.0% | `gen_header.exs`、`gen_manifest.exs`、`ods-extract`（含 `CMakeLists.txt`） |
 | `native/include/**/*.h` | 14 | 544 | 1.6% | 自定义 Beaver MLIR C 扩展头 |
-| **合计** | **236** | **33,765** | **100%** | 相比 `#784` 瘦身后的 19,995 行已回涨 +69% |
+| **合计** | **237** | **33,783** | **100%** | 相比 `#784` 瘦身后的 19,995 行已回涨 +69% |
 
 ### 4.2 逐子系统审计与去留判定
 
 | 现状子系统（路径） | 规模 | 审计结论 | Beaver 2.0 处置建议 |
 | --- | ---: | --- | --- |
-| `lib/beaver.ex`、`env.ex`、`ssa.ex`、`sigils.ex`、`deferred.ex` | ~696 行 | **核心差异化资产** | **保留并提纯**：作为 L3 Elixir 旗舰 DSL 前端，改接 L1 粗粒度 Binary IR，去除裸 MLIR 指针耦合 |
-| `lib/beaver/ssa/*`、`mlir/cfg.ex`、`mlir/safepoint.ex`、`mlir/struct_layout.ex`、`mlir/dominance_info.ex`、`mlir/template/*`、`native/lib/CAPI/BeaverAnalysis.cpp` | ~3,760 行 | **被误埋在 MLIR/BEAM 下的真正高价值核心** | **下沉重写进 L1 `beaver-core`**：脱离 `MlirContext` 独立存在，补齐多目标 BitPack ABI 指纹与通用 Dataflow，同时编译到原生与 WASM |
+| `lib/beaver.ex`、`env.ex`、`ssa.ex`、`sigils.ex`、`deferred.ex` | ~693 行 | **核心差异化资产** | **保留并提纯**：作为 L3 Elixir 旗舰 DSL 前端，改接 L1 粗粒度 Binary IR，去除裸 MLIR 指针耦合 |
+| `lib/beaver/ssa/*`、`mlir/cfg.ex`、`mlir/safepoint.ex`（606 行）、`mlir/struct_layout.ex`、`mlir/dominance_info.ex`、`mlir/template/*`、`native/lib/CAPI/BeaverAnalysis.cpp` | ~4,077 行 | **被误埋在 MLIR/BEAM 下的真正高价值核心** | **下沉重写进 MoonBit L1 `beaver-core`**：脱离 `MlirContext` 独立存在，补齐多目标 BitPack ABI 指纹与通用 Dataflow，同时编译到原生与 WASM |
 | `lib/beaver/mlir/target/llvmir.ex`、`native/lib/CAPI/BeaverLLVMIR.cpp`、`native/src/llvm_ir.zig` | ~2,001 行 | **混合了 MLIR 转译与 LLVM 发射，且硬锁 LLVM 版本** | **拆出 L2a `beaver-llvm-lite`**：以 `dlopen(libLLVM 18..24)` 替代编译期链接，支持直出文本 `.ll` 并行发射 `.o`；MLIR→LLVM 转译留在 L2b |
-| `lib/beaver/mlir/triton*`、`mlir/cuda.ex`、`mlir/transform*`、`mlir/dialect/*`、`native/src/cuda_runner.zig`、`BeaverGPU.cpp`、`guides/transform-autotuning.md` | ~2,950 行 | **MLIR 真正不可替代的主战场** | **收敛为 L2b `beaver-mlir` / `beaver-gpu` 可选后端包**：聚焦 GPU/Triton/Transform 自动调优，采用粗粒度管线接口，不再捆绑进默认核心 |
-| `lib/beaver/build/*`、`parallel.ex`、`mlir/action_tracing.ex`、`mlir/optimization_remarks.ex`、`mlir/diagnostic.ex` | ~1,589 行 | **高价值工程基座，但当前强耦合进程内 NIF** | **保留理念并升级**：ArtifactCache + 并行调度升级为支持 in-proc / out-of-proc Worker 的统一执行器，并输出结构化 JSON 诊断与耗时归因 |
-| `lib/beaver/mlir/capi*.ex`、`native/tools/capi/*`、`native/src/capi_registry.zig`、`native/src/mlir_capi.zig`、`native/src/ir_fast.zig`、`lib/beaver/mlir/ir_batch*` | ~3,750 行 | **细粒度 C API 透传与为修补 NIF 边界产生的次生复杂度** | **冻结并逐步移除**：不再维护 2,200+ 细粒度反射包装与 `clang -ast-dump` 环形构建，由 `< 40` 个粗粒度 C ABI + Binary IR 取代 |
-| `lib/beaver/mlir/callback_server.ex`、`external_interface.ex`、`external_pass.ex`、`memory_effects.ex`、`conditionally_speculatable.ex`、`trait.ex`、`native/src/callback_bridge.zig`、`callback_args.zig`、`execution.ex`、`BeaverExecution.cpp` | ~2,450 行 | **最高复杂度与最高崩溃风险区** | **彻底废弃 C++→BEAM 重入回调**：改为声明式规则/PDL、原生/WASM Pass 插件或纯数据快照变换 |
-| `lib/beaver/slang.ex`、`lib/beaver/pattern*`、`lib/beaver/mlir/conversion*`、`native/src/conversion.zig` | ~3,650 行 | **重度依赖动态方言与细粒度 C++ 回调** | **按需精简迁移至 L2b**：仅保留声明式方言 Schema 与 PDL/声明式 Conversion Plan，移除运行期重入 Elixir 回调路径 |
-| `lib/beaver/enif*`、`native/src/enif_support.zig`、`windows_enif.zig`、`Kinda` 依赖 | ~600 行 + 外部绑定框架 | **强绑定 BEAM NIF 细节与多构建栈粘合剂** | **大幅削减**：原生核心不依赖 `erl_nif`，Elixir 绑定层仅通过极薄的粗粒度 NIF/Port 接入，不再依赖 `Kinda` 做全量类型反射 |
+| `lib/beaver/mlir/triton*`、`mlir/cuda.ex`、`mlir/transform*`、`mlir/dialect/*`、`native/src/cuda_runner.zig`、`BeaverGPU.cpp`、`guides/transform-autotuning.md` | ~3,019 行 | **MLIR 真正不可替代的主战场** | **收敛为 L2b `beaver-mlir` / `beaver-gpu` 可选后端包**：聚焦 GPU/Triton/Transform 自动调优，采用粗粒度管线接口，不再捆绑进默认核心 |
+| `lib/beaver/build/*`、`parallel.ex`、`mlir/action_tracing.ex`、`mlir/optimization_remarks.ex`、`mlir/diagnostic.ex` | ~1,593 行 | **高价值工程基座，但当前强耦合进程内 NIF** | **保留理念并升级**：ArtifactCache + 并行调度升级为支持 in-proc / out-of-proc Worker 的统一执行器，并输出结构化 JSON 诊断与耗时归因 |
+| `lib/beaver/mlir/capi*.ex`、`native/tools/capi/*`、`native/src/capi_registry.zig`、`native/src/mlir_capi.zig`、`native/src/ir_fast.zig`、`lib/beaver/mlir/ir_batch*` | ~3,192 行 | **细粒度 C API 透传与为修补 NIF 边界产生的次生复杂度** | **冻结并逐步移除**：不再维护 2,154 项细粒度反射包装与 `clang -ast-dump` 环形构建，由 `<= 40` 个粗粒度 C ABI + Binary IR 取代 |
+| `lib/beaver/mlir/callback_server.ex`、`external_interface.ex`、`external_pass.ex`、`memory_effects.ex`、`conditionally_speculatable.ex`、`trait.ex`、`native/src/callback_bridge.zig`、`callback_args.zig`、`execution.ex`、`BeaverExecution.cpp` | ~2,181 行 | **最高复杂度与最高崩溃风险区** | **彻底废弃 C++→BEAM 重入回调**：改为声明式规则/PDL、原生/WASM Pass 插件或纯数据快照变换 |
+| `lib/beaver/slang.ex`、`lib/beaver/pattern*`、`lib/beaver/mlir/conversion*`、`native/src/conversion.zig` | ~4,336 行 | **重度依赖动态方言与细粒度 C++ 回调** | **按需精简迁移至 L2b**：仅保留声明式方言 Schema 与 PDL/声明式 Conversion Plan，移除运行期重入 Elixir 回调路径 |
+| `lib/beaver/enif*`、`native/src/enif_support.zig`、`windows_enif.zig`、`Kinda` 依赖 | ~518 行 + 外部绑定框架 | **强绑定 BEAM NIF 细节与多构建栈粘合剂** | **大幅削减**：原生核心不依赖 `erl_nif`，Elixir 绑定层仅通过极薄的粗粒度 NIF/Port 接入，不再依赖 `Kinda` 做全量类型反射 |
 | `lib/beaver/wasm*` | ~174 行 | **方向正确但未发挥原生编译优势** | **升级为 L1 原生导出目标**：直接将 `beaver-core` 编译为 `wasm`/`wasm-gc` 供浏览器 IR Studio 与沙箱 Verifier 使用 |
 
 ---
