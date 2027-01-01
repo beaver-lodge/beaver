@@ -21,4 +21,12 @@ test "wasm_api verifies BVIR1, optimizes, emits LLVM IR + MLIR text, and produce
   let abi = demo_abi_manifest_json()
   assert_true(abi.contains("\"ok\":true"))
   assert_true(abi.contains("BeaverKernelArgs"))
+
+  let custom_abi = abi_struct_json("GridDesc", "ptr:ptr, m:i32, n:i32, scale:f64", false)
+  assert_true(custom_abi.contains("\"ok\":true"))
+  assert_true(custom_abi.contains("GridDesc"))
+  assert_true(custom_abi.contains("BEAVER_ABI_GridDesc_FINGERPRINT"))
+
+  let bad_abi = abi_struct_json("Bad", "x:unknown_ty", false)
+  assert_true(bad_abi.contains("\"ok\":false"))
 }

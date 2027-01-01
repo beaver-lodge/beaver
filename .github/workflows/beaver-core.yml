@@ -5,6 +5,8 @@ on:
     paths:
       - "core/**"
       - "backends/llvm-lite/**"
+      - "backends/mlir/**"
+      - "guides/beaver-2-0-migration.md"
       - ".github/workflows/beaver-core.yml"
   workflow_dispatch:
 
@@ -13,7 +15,7 @@ permissions:
 
 jobs:
   moonbit-core-zero-llvm:
-    name: beaver-core (MoonBit native + wasm-gc, zero LLVM)
+    name: beaver-core (MoonBit native + wasm-gc + browser studio, zero LLVM)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -33,8 +35,27 @@ jobs:
           moon build --target js --release wasm_api
           test -x _build/native/release/build/cmd/beaver_core/beaver_core.exe
           test -s _build/wasm-gc/release/build/wasm_api/wasm_api.wasm
+          test -s _build/js/release/build/wasm_api/wasm_api.js
+          test -f web/index.html
+          node web/smoke_test.mjs
           ./_build/native/release/build/cmd/beaver_core/beaver_core.exe version
           ./_build/native/release/build/cmd/beaver_core/beaver_core.exe abi-demo
+
+  beaver-mlir-standalone:
+    name: beaver_mlir (L2b optional package, zero Kinda/LLVM)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: "27"
+          elixir-version: "1.18"
+      - name: Test optional backends/mlir standalone package
+        run: |
+          cd backends/mlir
+          mix format --check-formatted
+          mix compile --warnings-as-errors
+          mix test --warnings-as-errors
 
   llvm-lite:
     name: beaver-llvm-lite (headerless dlopen C11)

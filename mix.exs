@@ -65,6 +65,7 @@ defmodule Beaver.MixProject do
       extras: [
         "guides/your-first-beaver-compiler.livemd",
         "guides/architecture.md",
+        "guides/beaver-2-0-migration.md",
         "guides/passes-and-patterns.md",
         "guides/core-api-migration.md",
         "guides/incremental-compilation-runtime.md",
@@ -85,6 +86,14 @@ defmodule Beaver.MixProject do
       end,
       api_reference: false,
       groups_for_modules: [
+        "Beaver 2.0": [
+          ~r"^Beaver\.Core",
+          Beaver.LLVM.Lite,
+          Beaver.Autotuner,
+          Beaver.Build.Worker,
+          Beaver.Build.Diagnostic,
+          Beaver.Deprecation
+        ],
         DSL: [
           Beaver,
           Beaver.Env,

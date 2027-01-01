@@ -38,4 +38,30 @@ defmodule Beaver.CAPIFreezeTest do
       assert is_binary(notice) and String.contains?(notice, "RFC 0001")
     end
   end
+
+  test "Beaver 2.0 default core boundary stays within RFC 0001 <= 40 ceiling and retirement plan is complete" do
+    plan = Deprecation.retirement_plan()
+    assert plan.lts_branch == "release/0.4-lts"
+    assert plan.core_boundary_ceiling == 40
+    assert "lib/beaver/mlir/capi.ex" in plan.removable_paths
+    assert "native/src/callback_bridge.zig" in plan.removable_paths
+    assert map_size(plan.replacements) >= 6
+
+    root = Path.expand("..", __DIR__)
+    core_h = File.read!(Path.join(root, "core/include/beaver_core.h"))
+    llvm_h = File.read!(Path.join(root, "backends/llvm-lite/include/beaver_llvm_lite.h"))
+
+    core_ops = Regex.scan(~r/\bBVR_OP_[A-Z0-9_]+\s*=/, core_h) |> length()
+    llvm_fns = Regex.scan(~r/\bbvl_[a-z0-9_]+\s*\(/, llvm_h) |> length()
+    total_boundary = core_ops + llvm_fns
+
+    assert core_ops > 0
+    assert llvm_fns > 0
+    assert total_boundary <= Deprecation.core_2_0_boundary_ceiling()
+
+    mlir_mix = File.read!(Path.join(root, "backends/mlir/mix.exs"))
+    refute String.contains?(mlir_mix, ":kinda")
+    refute String.contains?(mlir_mix, "callback_bridge")
+    refute String.contains?(mlir_mix, "capi_manifest")
+  end
 end

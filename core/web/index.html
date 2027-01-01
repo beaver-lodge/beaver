@@ -1,0 +1,274 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Beaver 2.0 · Browser WASM/JS IR Studio (MoonBit)</title>
+    <style>
+      :root {
+        --bg: #0d1117;
+        --panel: #161b22;
+        --border: #30363d;
+        --text: #e6edf3;
+        --muted: #8b949e;
+        --accent: #58a6ff;
+        --ok: #3fb950;
+        --err: #f85149;
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
+        background: var(--bg);
+        color: var(--text);
+        line-height: 1.5;
+      }
+      header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 1rem 1.5rem;
+        border-bottom: 1px solid var(--border);
+        background: var(--panel);
+      }
+      header h1 { margin: 0; font-size: 1.1rem; }
+      .badge {
+        font-family: ui-monospace, SFMono-Regular, monospace;
+        font-size: 0.8rem;
+        padding: 0.25rem 0.6rem;
+        border-radius: 999px;
+        border: 1px solid var(--border);
+        color: var(--ok);
+      }
+      main {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 1rem;
+        padding: 1.25rem 1.5rem;
+      }
+      @media (max-width: 960px) {
+        main { grid-template-columns: 1fr; }
+      }
+      section {
+        background: var(--panel);
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        padding: 1rem;
+      }
+      h2 { margin: 0 0 0.75rem; font-size: 0.95rem; color: var(--accent); }
+      .controls { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-bottom: 0.75rem; align-items: center; }
+      select, input, button, textarea {
+        background: var(--bg);
+        color: var(--text);
+        border: 1px solid var(--border);
+        border-radius: 6px;
+        padding: 0.4rem 0.6rem;
+        font-family: ui-monospace, SFMono-Regular, monospace;
+        font-size: 0.85rem;
+      }
+      button {
+        background: #1f6feb;
+        border-color: #388bfd;
+        cursor: pointer;
+        font-weight: 600;
+      }
+      button:hover { background: #388bfd; }
+      textarea { width: 100%; min-height: 220px; resize: vertical; }
+      pre {
+        background: var(--bg);
+        border: 1px solid var(--border);
+        border-radius: 6px;
+        padding: 0.75rem;
+        overflow: auto;
+        font-size: 0.82rem;
+        max-height: 360px;
+        margin: 0.5rem 0 0;
+      }
+      .tabs { display: flex; gap: 0.4rem; margin-bottom: 0.5rem; }
+      .tab {
+        background: var(--bg);
+        border: 1px solid var(--border);
+        color: var(--muted);
+        padding: 0.3rem 0.7rem;
+      }
+      .tab.active { color: var(--text); border-color: var(--accent); }
+      .meta { font-size: 0.82rem; color: var(--muted); margin-bottom: 0.5rem; }
+      .error { color: var(--err); }
+    </style>
+  </head>
+  <body>
+    <header>
+      <h1>Beaver 2.0 · Browser IR Studio (Zero-LLVM MoonBit Engine)</h1>
+      <span id="version-badge" class="badge">loading moonbit core…</span>
+    </header>
+
+    <main>
+      <section>
+        <h2>1. BVIR1 Module Input</h2>
+        <div class="controls">
+          <select id="preset-select"></select>
+          <button id="run-btn" type="button">Verify · Analyze · Optimize</button>
+        </div>
+        <div id="preset-desc" class="meta"></div>
+        <textarea id="ir-json" spellcheck="false"></textarea>
+        <div id="bvir-meta" class="meta"></div>
+      </section>
+
+      <section>
+        <h2>2. Zero-MLIR Analysis &amp; Lowered Output</h2>
+        <div class="tabs">
+          <button class="tab active" data-tab="analysis" type="button">CFG / Dom / Liveness / Safepoints</button>
+          <button class="tab" data-tab="llvm" type="button">LLVM IR (.ll)</button>
+          <button class="tab" data-tab="mlir" type="button">MLIR Text</button>
+        </div>
+        <div id="pass-stats" class="meta"></div>
+        <pre id="ir-output">Click "Verify · Analyze · Optimize" to run MoonBit beaver-core in the browser.</pre>
+      </section>
+
+      <section style="grid-column: 1 / -1;">
+        <h2>3. Single Source of Truth Kernel ABI (FNV-1a 64-bit Fingerprint)</h2>
+        <div class="controls">
+          <input id="abi-name" value="BeaverKernelArgs" aria-label="Struct name" />
+          <input
+            id="abi-fields"
+            style="flex: 1; min-width: 280px;"
+            value="data_ptr:ptr, len:i64, flags:i32, tag:i8"
+            aria-label="Struct fields"
+          />
+          <label class="meta" style="margin: 0;">
+            <input id="abi-packed" type="checkbox" /> packed
+          </label>
+          <button id="abi-btn" type="button">Compute ABI</button>
+        </div>
+        <div class="tabs">
+          <button class="tab active" data-abi-tab="summary" type="button">Layout &amp; Fingerprint</button>
+          <button class="tab" data-abi-tab="c11" type="button">C11 (_Static_assert)</button>
+          <button class="tab" data-abi-tab="elixir" type="button">Elixir</button>
+          <button class="tab" data-abi-tab="llvm" type="button">LLVM</button>
+          <button class="tab" data-abi-tab="js_wasm" type="button">JS / WASM</button>
+        </div>
+        <pre id="abi-output"></pre>
+      </section>
+    </main>
+
+    <script type="module">
+      import { encodeModule, PRESETS } from "./bvir.mjs";
+      import * as core from "../_build/js/release/build/wasm_api/wasm_api.js";
+
+      const badge = document.getElementById("version-badge");
+      const presetSelect = document.getElementById("preset-select");
+      const presetDesc = document.getElementById("preset-desc");
+      const irJson = document.getElementById("ir-json");
+      const bvirMeta = document.getElementById("bvir-meta");
+      const passStats = document.getElementById("pass-stats");
+      const irOutput = document.getElementById("ir-output");
+
+      const abiName = document.getElementById("abi-name");
+      const abiFields = document.getElementById("abi-fields");
+      const abiPacked = document.getElementById("abi-packed");
+      const abiOutput = document.getElementById("abi-output");
+
+      badge.textContent = core.version();
+
+      let currentTab = "analysis";
+      let currentAbiTab = "summary";
+      let lastIrState = { analysis: "", llvm: "", mlir: "" };
+      let lastAbiState = null;
+
+      for (const [key, preset] of Object.entries(PRESETS)) {
+        const opt = document.createElement("option");
+        opt.value = key;
+        opt.textContent = preset.label;
+        presetSelect.appendChild(opt);
+      }
+
+      function loadPreset(key) {
+        const p = PRESETS[key];
+        presetDesc.textContent = p.description;
+        irJson.value = JSON.stringify(p.module, null, 2);
+        runPipeline();
+      }
+
+      function renderIrTab() {
+        irOutput.textContent = lastIrState[currentTab] || "";
+      }
+
+      function runPipeline() {
+        try {
+          const mod = JSON.parse(irJson.value);
+          const bytes = encodeModule(mod);
+          bvirMeta.textContent = `Encoded BVIR1 payload: ${bytes.length} bytes`;
+
+          const analysis = JSON.parse(core.verify_and_analyze_bvir(bytes, 31));
+          const emitted = JSON.parse(core.optimize_and_emit_llvm_from_bvir(bytes));
+
+          if (!emitted.ok) {
+            passStats.innerHTML = `<span class="error">Verification failed</span>`;
+            lastIrState = {
+              analysis: JSON.stringify(analysis, null, 2),
+              llvm: JSON.stringify(emitted, null, 2),
+              mlir: JSON.stringify(emitted, null, 2),
+            };
+          } else {
+            passStats.textContent = `Constant-folded ops: ${emitted.folded_ops} · Dead ops eliminated: ${emitted.removed_dead_ops}`;
+            lastIrState = {
+              analysis: JSON.stringify(analysis, null, 2),
+              llvm: emitted.llvm_ir,
+              mlir: emitted.mlir_text,
+            };
+          }
+          renderIrTab();
+        } catch (err) {
+          passStats.innerHTML = `<span class="error">${err.message}</span>`;
+          irOutput.textContent = String(err.stack || err);
+        }
+      }
+
+      function renderAbiTab() {
+        if (!lastAbiState) return;
+        if (!lastAbiState.ok) {
+          abiOutput.textContent = JSON.stringify(lastAbiState, null, 2);
+          return;
+        }
+        if (currentAbiTab === "summary") {
+          const { c11, elixir, llvm, js_wasm, ...summary } = lastAbiState;
+          abiOutput.textContent = JSON.stringify(summary, null, 2);
+        } else {
+          abiOutput.textContent = lastAbiState[currentAbiTab] || "";
+        }
+      }
+
+      function runAbi() {
+        lastAbiState = JSON.parse(
+          core.abi_struct_json(abiName.value, abiFields.value, abiPacked.checked)
+        );
+        renderAbiTab();
+      }
+
+      presetSelect.addEventListener("change", () => loadPreset(presetSelect.value));
+      document.getElementById("run-btn").addEventListener("click", runPipeline);
+      document.getElementById("abi-btn").addEventListener("click", runAbi);
+
+      document.querySelectorAll("[data-tab]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          document.querySelectorAll("[data-tab]").forEach((b) => b.classList.remove("active"));
+          btn.classList.add("active");
+          currentTab = btn.dataset.tab;
+          renderIrTab();
+        });
+      });
+
+      document.querySelectorAll("[data-abi-tab]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          document.querySelectorAll("[data-abi-tab]").forEach((b) => b.classList.remove("active"));
+          btn.classList.add("active");
+          currentAbiTab = btn.dataset.abiTab;
+          renderAbiTab();
+        });
+      });
+
+      loadPreset("const_fold_dce");
+      runAbi();
+    </script>
+  </body>
+</html>
