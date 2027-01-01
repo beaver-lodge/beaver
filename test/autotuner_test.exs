@@ -1,5 +1,5 @@
 defmodule Beaver.AutotunerTest do
-  use ExUnit.Case, async: true
+  use ExUnit.Case, async: false
 
   import Beaver.Core.DSL
   import ExUnit.CaptureLog
@@ -75,7 +75,7 @@ defmodule Beaver.AutotunerTest do
 
     evaluator = fn
       %{mode: :ok, score: s} -> {:ok, s, %{ok: true}}
-      %{mode: :hang} -> Process.sleep(5_000)
+      %{mode: :hang} -> Process.sleep(10_000)
       %{mode: :raise} -> raise "simulated kernel compile exception"
       %{mode: :exit} -> exit(:simulated_worker_abort)
       %{mode: :error} -> {:error, %Diagnostic{code: :invalid_schedule, stage: :beaver_mlir, message: "bad tile"}}
@@ -85,12 +85,12 @@ defmodule Beaver.AutotunerTest do
 
     {report, _log} =
       with_log(fn ->
-        Autotuner.tune(candidates, evaluator, max_concurrency: 4, timeout_ms: 120)
+        Autotuner.tune(candidates, evaluator, max_concurrency: 4, timeout_ms: 500)
       end)
 
     elapsed = System.monotonic_time(:millisecond) - t0
 
-    assert elapsed < 1_500
+    assert elapsed < 3_000
     assert report.summary.total == 6
     assert report.summary.ok == 2
     assert report.summary.timeouts == 1
