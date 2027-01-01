@@ -771,7 +771,24 @@ defmodule Beaver.MLIR.Target.LLVMIR do
     {value, System.monotonic_time(:nanosecond) - start}
   end
 
-  defp sha256(bytes), do: Beaver.Build.ArtifactCache.digest(bytes)
+  defp sha256(bytes), do: :crypto.hash(:sha256, bytes) |> Base.encode16(case: :lower)
   defp temp_path(path), do: "#{path}.tmp-#{System.pid()}-#{System.unique_integer([:positive])}"
-  defp write_atomic!(path, bytes), do: Beaver.Build.ArtifactCache.write_atomic!(path, bytes)
+
+  defp write_atomic!(path, data) do
+    bytes = IO.iodata_to_binary(data)
+
+    unless File.read(path) == {:ok, bytes} do
+      File.mkdir_p!(Path.dirname(path))
+      temporary = temp_path(path)
+
+      try do
+        File.write!(temporary, bytes)
+        File.rename!(temporary, path)
+      after
+        File.rm(temporary)
+      end
+    end
+
+    path
+  end
 end

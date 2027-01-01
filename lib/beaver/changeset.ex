@@ -120,7 +120,8 @@ defmodule Beaver.Changeset do
     """
   end
 
-  @shorthand_types Beaver.MLIR.IRBatch.Spec.types()
+  @shorthand_types Map.new(~w(i1 i8 i16 i32 i64 i128 index f16 bf16 f32 f64 none)a, &{&1, to_string(&1)})
+                   |> Map.put(:ptr, "!llvm.ptr")
   @type deferred_type() :: {:parametric, term(), term(), term()}
   @type type() :: Type.t() | String.t() | atom() | deferred_type() | [Type.t() | String.t() | atom() | deferred_type()]
   @type result() :: :infer | type() | Deferred.contextual(type())

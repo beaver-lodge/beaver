@@ -118,4 +118,62 @@ defmodule PDLTest do
       assert ir_string =~ "tosa.sub"
     end
   end
+
+  test "PDL selection includes new matching symbols introduced by another rule", %{ctx: ctx} do
+    alias Beaver.Pattern.PDL
+
+    entries = [
+      PDL.Source.retarget("rename_start", "start", "middle", ["i64"]),
+      PDL.Source.retarget("rename_middle", "middle", "finish", ["i64"])
+    ]
+
+    key = {__MODULE__, make_ref()}
+    on_exit(fn -> :persistent_term.erase({PDL, key}) end)
+    rules = PDL.fetch(key, 1, fn -> entries end)
+    assert rules == PDL.fetch(key, 1, fn -> flunk("unchanged rules rebuilt") end)
+    refute PDL.new(Enum.reverse(entries)).digest == rules.digest
+    refute PDL.applicable?(rules, ["unrelated"])
+
+    source =
+      "module { func.func private @start(i64) -> i64 func.func private @middle(i64) -> i64 func.func private @finish(i64) -> i64 func.func @user(%x: i64) -> i64 { %r = func.call @start(%x) : (i64) -> i64 return %r : i64 } }"
+
+    MLIR.Module.with_module(ctx, source, fn module ->
+      PDL.apply!(rules, module)
+      assert MLIR.SymbolTable.referenced_symbols(MLIR.verify!(module)) == ["finish"]
+    end)
+
+    MLIR.Context.with_context(fn other ->
+      MLIR.Module.with_module(other, source, fn module ->
+        assert MLIR.SymbolTable.referenced_symbols(PDL.apply!(rules, module)) == ["finish"]
+      end)
+    end)
+  end
+
+  test "structured PDL retains result order and rejects mismatched result types", %{ctx: ctx} do
+    alias Beaver.Pattern.PDL
+    match = [{[:a, :b], "func.call", [:x, :y], ["i64", "i64"], [callee: "@pair"]}]
+    rule = PDL.Source.pattern("swap", "pair", 1, match, [], [:y, :x])
+
+    source =
+      "func.func private @pair(i64, i64) -> (i64, i64)\nfunc.func @run(%x: i64, %y: i64) -> i64 attributes {llvm.emit_c_interface} { %a, %b = func.call @pair(%x, %y) : (i64, i64) -> (i64, i64) %r = arith.subi %a, %b : i64 return %r : i64 }"
+
+    MLIR.Module.with_module(ctx, source, fn module ->
+      PDL.new([rule]) |> PDL.apply!(module)
+      assert MLIR.SymbolTable.referenced_symbols(MLIR.verify!(module)) == []
+      passes = ~w(convert-arith-to-llvm convert-cf-to-llvm convert-func-to-llvm reconcile-unrealized-casts)
+      Enum.reduce(passes, module, &Beaver.Composer.append(&2, &1)) |> Beaver.Composer.run!()
+
+      Beaver.Native.with_resource(MLIR.ExecutionEngine.create!(module), &MLIR.ExecutionEngine.destroy/1, fn jit ->
+        ret = Beaver.Native.I64.make(0)
+        MLIR.ExecutionEngine.invoke!(jit, "run", [Beaver.Native.I64.make(17), Beaver.Native.I64.make(3)], ret)
+        assert Beaver.Native.to_term(ret) == -14
+      end)
+    end)
+
+    bad = [{[:a, :b], "func.call", [:x], ["i64"], [callee: "@pair"]}]
+
+    assert_raise ArgumentError, "PDL result/type count mismatch", fn ->
+      PDL.Source.pattern("bad", "pair", 1, bad, [], [:a])
+    end
+  end
 end

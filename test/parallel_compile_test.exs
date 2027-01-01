@@ -1,6 +1,5 @@
 defmodule Beaver.ParallelCompileTest do
   use ExUnit.Case, async: true
-  alias Beaver.Build.ArtifactCache
   alias Beaver.MLIR
   alias Beaver.MLIR.{Context, Module, Target.LLVMIR}
 
@@ -226,32 +225,6 @@ defmodule Beaver.ParallelCompileTest do
       all_inputs = Enum.map(objs_a ++ objs_b, &%{object: &1})
       lib = LLVMIR.link_shared!(all_inputs, Path.join(dir, "multi_lto" <> LLVMIR.shared_library_extension()))
       assert File.regular?(lib)
-    after
-      File.rm_rf(dir)
-    end
-  end
-
-  test "ArtifactCache.map_json! executes cache misses in parallel while preserving order" do
-    dir = Path.join(System.tmp_dir!(), "beaver-cache-par-#{System.unique_integer([:positive])}")
-
-    try do
-      items = for i <- 1..6, do: %{"id" => i}
-
-      {results, built} =
-        ArtifactCache.map_json!(items, dir, "rev-1", fn _ -> false end, fn %{"id" => i} -> %{"sq" => i * i} end,
-          max_concurrency: 3
-        )
-
-      assert built == 6
-      assert results == for(i <- 1..6, do: %{"sq" => i * i})
-
-      {cached, built2} =
-        ArtifactCache.map_json!(items, dir, "rev-1", fn _ -> false end, fn _ -> raise "should hit cache" end,
-          max_concurrency: 3
-        )
-
-      assert built2 == 0
-      assert cached == results
     after
       File.rm_rf(dir)
     end

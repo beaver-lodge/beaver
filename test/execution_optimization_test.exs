@@ -2,7 +2,7 @@ defmodule ExecutionOptimizationTest do
   use ExUnit.Case, async: true
   alias Beaver.{Composer, MLIR, Native, Walker}
   alias Beaver.Execution.Profile
-  alias Beaver.MLIR.{CAPI, Context, IRBatch, Operation, Rewrite}
+  alias Beaver.MLIR.{CAPI, Context, Operation, Rewrite}
   alias Beaver.Pattern.Native.Program
 
   defmodule Lifecycle do
@@ -265,46 +265,6 @@ defmodule ExecutionOptimizationTest do
         end
       )
     end
-  end
-
-  test "batch snapshots preserve values and invalid edits fail before mutation", %{ctx: ctx} do
-    ir = ir(ctx)
-    [op, ret] = operations(ir)
-    [snapshot] = IRBatch.read([op], attributes: [:note])
-    assert snapshot.name == "arith.ori" and snapshot.attributes == %{"note" => nil}
-    assert Enum.zip(snapshot.operands, Walker.operands(op)) |> Enum.all?(fn {a, b} -> MLIR.equal?(a, b) end)
-    assert length(snapshot.result_types) == 1
-    note = MLIR.Attribute.string("batched", ctx: ctx)
-
-    assert {{:ok, _, []}, receipt} =
-             Profile.capture(fn p ->
-               IRBatch.update(
-                 ir,
-                 [{:attribute, op, :note, note}, {:operand, ret, 0, hd(snapshot.operands)}],
-                 profile: p
-               )
-             end)
-
-    assert receipt.phases.batch_update.count == 1
-    assert MLIR.Attribute.value(op[:note]) == "batched"
-    assert MLIR.equal?(CAPI.mlirOperationGetOperand(ret, 0), hd(snapshot.operands))
-
-    assert_raise ArgumentError, ~r/InvalidOperandIndex/, fn ->
-      IRBatch.update(ir, [
-        {:attribute, op, :note, MLIR.Attribute.string("wrong", ctx: ctx)},
-        {:operand, ret, 50, hd(snapshot.operands)}
-      ])
-    end
-
-    assert MLIR.Attribute.value(op[:note]) == "batched"
-    assert_raise ArgumentError, ~r/BatchTooLarge/, fn -> IRBatch.read(List.duplicate(op, 257)) end
-    other = context()
-
-    assert_raise ArgumentError, ~r/ContextMismatch/, fn ->
-      IRBatch.update(ir, [{:attribute, op, :local, note}, {:attribute, op, :foreign, MLIR.Attribute.unit(ctx: other)}])
-    end
-
-    assert :error = Operation.fetch(op, "local")
   end
 
   test "declarative replacement agrees with callbacks and avoids BEAM calls", %{ctx: ctx} do

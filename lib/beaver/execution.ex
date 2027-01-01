@@ -11,7 +11,7 @@ defmodule Beaver.Execution do
   end
 
   def run(ctx, command, arguments, opts \\ []) do
-    session = if command in [:pass, :rewrite, :update, :transform], do: opts[:analysis_session]
+    session = if command in [:pass, :rewrite, :transform], do: opts[:analysis_session]
     MLIR.AnalysisSession.track(session, fn -> execute(ctx, command, arguments, opts) end)
   end
 
@@ -53,8 +53,6 @@ defmodule Beaver.Execution do
   end
 
   defp phase(:pass), do: :native_pass
-  defp phase(:snapshot), do: :batch_read
-  defp phase(:update), do: :batch_update
   defp phase(command), do: command
 
   @doc false

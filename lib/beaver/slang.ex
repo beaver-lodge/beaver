@@ -799,10 +799,7 @@ defmodule Beaver.Slang do
   """
   @spec schema_digest(module()) :: String.t()
   def schema_digest(mod) when is_atom(mod),
-    do:
-      Beaver.Build.ArtifactCache.fetch_revision(__MODULE__, mod, mod.__info__(:md5), fn ->
-        compute_schema_digest(mod)
-      end)
+    do: fetch_revision(mod, mod.__info__(:md5), fn -> compute_schema_digest(mod) end)
 
   defp compute_schema_digest(mod) do
     ir_text = with_verified_irdl_module(mod, &MLIR.to_string(&1, generic: true))
@@ -1173,9 +1170,19 @@ defmodule Beaver.Slang do
   end
 
   defp cached_irdl_bytecode(mod) do
-    Beaver.Build.ArtifactCache.fetch_revision(__MODULE__, {:irdl_bytecode, mod}, mod.__info__(:md5), fn ->
+    fetch_revision({:irdl_bytecode, mod}, mod.__info__(:md5), fn ->
       with_verified_irdl_module(mod, &MLIR.Bytecode.write!/1)
     end)
+  end
+
+  defp fetch_revision(key, revision, build) do
+    cache_key = {__MODULE__, key}
+    cache_rev = {__MODULE__.__info__(:md5), revision}
+
+    case :persistent_term.get(cache_key, nil) do
+      {^cache_rev, value} -> value
+      _ -> tap(build.(), &:persistent_term.put(cache_key, {cache_rev, &1}))
+    end
   end
 
   defp with_verified_irdl_module(mod, fun) do

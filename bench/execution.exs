@@ -1,7 +1,7 @@
 # MIX_ENV=prod mix run bench/execution.exs [operations=1000] [samples=100] [hit_rate=100]
 defmodule ExecutionBench do
   alias Beaver.{Composer, MLIR, Native, Walker}
-  alias Beaver.MLIR.{AnalysisSession, CAPI, Context, IRBatch, Operation, Rewrite, Transform}
+  alias Beaver.MLIR.{AnalysisSession, CAPI, Context, Operation, Rewrite, Transform}
   alias Beaver.Pattern.Native.Program
 
   def run(count, samples, hit_rate) do
@@ -37,17 +37,6 @@ defmodule ExecutionBench do
         end)
 
       source = "module { func.func @f(%x: i64) -> i64 { #{adds} return %v#{count} : i64 } }"
-      attr = MLIR.Attribute.string("bench", ctx: ctx)
-
-      batches =
-        for workload <- [:reads, :writes], into: %{} do
-          cases =
-            for size <- [1, 32, 128, 256], into: %{} do
-              {batch_name(size), scenario(ctx, source, &batch(workload, &1, size, attr), &{&1, operations(&1)})}
-            end
-
-          {workload, cases}
-        end
 
       cold =
         for driver <- [:beam_worker, :beam_auto], into: %{} do
@@ -56,11 +45,11 @@ defmodule ExecutionBench do
 
       # Execute groups sequentially; each group rotates case order after warmup.
       results =
-        Map.merge(batches, %{
+        %{
           passes: passes,
           verifier_only: verification,
           cold_parse_run_destroy: cold
-        })
+        }
         |> Map.new(fn {key, cases} -> {key, sample(cases, samples)} end)
 
       {rewrites, rewrite_profile} = rewrites(ctx, count, samples, hit_rate)
@@ -279,51 +268,6 @@ defmodule ExecutionBench do
     end)
   end
 
-  defp batch(:reads, {_, ops}, size, _) do
-    rows =
-      if size == 1,
-        do: Enum.map(ops, &scalar_snapshot/1),
-        else: Enum.flat_map(Enum.chunk_every(ops, size), &IRBatch.read(&1, attributes: [:tag]))
-
-    true = length(rows) == length(ops)
-  end
-
-  defp batch(:writes, {ir, ops}, size, attr) do
-    if size == 1 do
-      MLIR.IRRewriter.with_rewriter(MLIR.context(ir), fn rewriter ->
-        Enum.each(ops, &set_attribute(rewriter, &1, attr))
-      end)
-    else
-      Enum.each(Enum.chunk_every(ops, size), fn group ->
-        {:ok, _, []} =
-          IRBatch.update(ir, Enum.map(group, &{:attribute, &1, "tag", attr}), verifier: false)
-      end)
-    end
-
-    {:ok, _} = MLIR.verify(ir, strategy: :dirty)
-  end
-
-  defp scalar_snapshot(op) do
-    operands = Enum.to_list(Walker.operands(op))
-    results = Enum.to_list(Walker.results(op))
-
-    %{
-      operation: op,
-      name: Operation.name(op),
-      operands: operands,
-      results: results,
-      operand_types: Enum.map(operands, &MLIR.Value.type/1),
-      result_types: Enum.map(results, &MLIR.Value.type/1),
-      attributes: %{"tag" => op["tag"]}
-    }
-  end
-
-  defp set_attribute(rewriter, op, attr) do
-    CAPI.mlirRewriterBaseStartOpModification(rewriter, op)
-    CAPI.mlirOperationSetAttributeByName(op, MLIR.StringRef.create("tag"), attr)
-    CAPI.mlirRewriterBaseFinalizeOpModification(rewriter, op)
-  end
-
   defp top_ops(ir), do: ir |> MLIR.Module.body() |> Walker.operations() |> Enum.to_list()
 
   defp operations(ir),
@@ -334,9 +278,6 @@ defmodule ExecutionBench do
       |> MLIR.Dialect.Func.entry_block()
       |> Walker.operations()
       |> Enum.filter(&(Operation.name(&1) == "arith.addi"))
-
-  defp batch_name(1), do: "scalar"
-  defp batch_name(n), do: "batch_#{n}"
 
   defp context(n),
     do: Context.create(threading: false, thread_safe: true, callback_executor: [max_concurrency: n])
