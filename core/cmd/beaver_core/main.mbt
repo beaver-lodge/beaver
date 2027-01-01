@@ -163,7 +163,10 @@ fn handle_frame(frame : Bytes) -> String {
           } else {
             (m, { folded_ops: 0, removed_dead_ops: 0 })
           }
-          let ll = @ir.emit_llvm_ir(final_m)
+          let ll = match @ir.emit_llvm_ir_checked(final_m) {
+            Ok(text) => text
+            Err(e) => return @diagnostics.error_json("moonllvm_lowering_failed", e)
+          }
           "{\"ok\":true,\"folded_ops\":\{rep.folded_ops},\"removed_dead_ops\":\{rep.removed_dead_ops},\"functions\":\{final_m.functions.length()},\"llvm_ir\":" +
           @diagnostics.json_escape(ll) +
           "}"

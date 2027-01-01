@@ -6,7 +6,7 @@ Zero-LLVM, zero-MLIR, zero-CMake, zero-BEAM native compiler core written in **Mo
 
 | Package | Targets | Responsibility |
 | --- | --- | --- |
-| `ir/` | `native`, `wasm-gc`, `wasm`, `js` | Arena-indexed SSA/Region IR (`FuncId`/`BlockId`/`OpId`/`ValId`), structural/SSA verifier, direct `.ll` & MLIR text emitters |
+| `ir/` | `native`, `wasm-gc`, `wasm`, `js` | Arena-indexed SSA/Region IR (`FuncId`/`BlockId`/`OpId`/`ValId`), structural/SSA verifier, typed LLVM IR lowering via [`moonbitlang/MoonLLVM`](https://github.com/moonbitlang/MoonLLVM) (`Kaida-Amethyst/MoonLLVM/IR`) & MLIR text emitter |
 | `abi/` | `native`, `wasm-gc`, `wasm`, `js` | `StructLayout`, `BitPackSpec`, `KernelAbiSpec`, deterministic 64-bit FNV-1a fingerprints, LLVM/C11/Elixir/JS-WASM codegen |
 | `ssa/` | `native`, `wasm-gc`, `wasm`, `js` | Zero-MLIR CFG, Cooper-Harvey-Kennedy dominators, backward liveness, forward range/constant analysis, DCE, and coroutine safepoint slot planning |
 | `bvir/` | `native`, `wasm-gc`, `wasm`, `js` | Compact `BVIR1` binary wire codec |

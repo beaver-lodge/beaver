@@ -28,6 +28,7 @@ jobs:
           unset LLVM_PREFIX LLVM_SYSPATH BEAVER_LLVM_LIB
           cd core
           moon version --all
+          moon update
           moon test --target native -d
           moon test --target wasm-gc -d
           moon build --target native --release cmd/beaver_core

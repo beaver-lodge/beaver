@@ -44,3 +44,4 @@ zig-out
 /backends/llvm-lite/build/
 /core/_build/
 /core/target/
+/core/.mooncakes/

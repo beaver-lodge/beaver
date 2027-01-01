@@ -29,7 +29,10 @@ pub fn optimize_and_emit_llvm_from_bvir(data : Bytes) -> String {
           "}"
       }
       let (opt_m, rep) = @ssa.optimize_module(m)
-      let ll = @ir.emit_llvm_ir(opt_m)
+      let ll = match @ir.emit_llvm_ir_checked(opt_m) {
+        Ok(text) => text
+        Err(e) => return @diagnostics.error_json("moonllvm_lowering_failed", e)
+      }
       let mlir = @ir.emit_mlir_text(opt_m)
       "{\"ok\":true,\"folded_ops\":\{rep.folded_ops},\"removed_dead_ops\":\{rep.removed_dead_ops},\"llvm_ir\":" +
       @diagnostics.json_escape(ll) +
