@@ -1,0 +1,4 @@
+import {
+  "beaver/core/ir",
+  "moonbitlang/core/encoding/utf8",
+}

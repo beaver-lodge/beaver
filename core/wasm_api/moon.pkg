@@ -1,0 +1,17 @@
+import {
+  "beaver/core/ir",
+  "beaver/core/abi",
+  "beaver/core/ssa",
+  "beaver/core/bvir",
+  "beaver/core/diagnostics",
+}
+
+pkgtype(kind: "foreign_library")
+
+options(
+  link: {
+    "js": {
+      "format": "esm",
+    },
+  },
+)

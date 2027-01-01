@@ -1,0 +1,53 @@
+name: Beaver 2.0 Core (MoonBit & llvm-lite)
+
+on:
+  pull_request:
+    paths:
+      - "core/**"
+      - "backends/llvm-lite/**"
+      - ".github/workflows/beaver-core.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  moonbit-core-zero-llvm:
+    name: beaver-core (MoonBit native + wasm-gc, zero LLVM)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install MoonBit toolchain
+        run: |
+          curl -fsSL https://cli.moonbitlang.com/install/unix.sh | bash
+          echo "$HOME/.moon/bin" >> "$GITHUB_PATH"
+      - name: Verify zero-LLVM environment and test/build beaver-core
+        run: |
+          unset LLVM_PREFIX LLVM_SYSPATH BEAVER_LLVM_LIB
+          cd core
+          moon version --all
+          moon test --target native -d
+          moon test --target wasm-gc -d
+          moon build --target native --release cmd/beaver_core
+          moon build --target wasm-gc --release wasm_api
+          moon build --target js --release wasm_api
+          test -x _build/native/release/build/cmd/beaver_core/beaver_core.exe
+          test -s _build/wasm-gc/release/build/wasm_api/wasm_api.wasm
+          ./_build/native/release/build/cmd/beaver_core/beaver_core.exe version
+          ./_build/native/release/build/cmd/beaver_core/beaver_core.exe abi-demo
+
+  llvm-lite:
+    name: beaver-llvm-lite (headerless dlopen C11)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install system libLLVM-18 (runtime library only, no llvm-dev headers)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libllvm18
+      - name: Build and test beaver-llvm-lite with zero LLVM headers
+        run: |
+          cd backends/llvm-lite
+          make all
+          make test
+          ./build/beaver-llvm-lite info

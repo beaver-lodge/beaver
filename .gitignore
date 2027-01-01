@@ -42,3 +42,5 @@ zig-out
 /scripts/install_llvm/_build/
 /scripts/install_llvm/deps/
 /backends/llvm-lite/build/
+/core/_build/
+/core/target/

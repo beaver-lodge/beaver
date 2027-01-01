@@ -10,3 +10,8 @@ Makefile
 backends/llvm-lite/Makefile
 backends/llvm-lite/include/*.h
 backends/llvm-lite/src/*.c
+core/moon.mod
+core/include/*.h
+core/**/*.mbt
+core/**/moon.pkg
+core/**/*.c
