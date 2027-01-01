@@ -36,7 +36,7 @@ defmodule Beaver.LLVM.Lite do
     lib_path = Keyword.get(opts, :lib_path)
     args = if lib_path && lib_path != "", do: ["--worker", "--lib", lib_path], else: ["--worker"]
 
-    base_env = Keyword.get(opts, :env, [])
+    base_env = Keyword.get(opts, :env, []) |> maybe_put_priv_fallback_env()
 
     env =
       if Keyword.get(opts, :allow_fault_injection, false) do
@@ -329,6 +329,29 @@ defmodule Beaver.LLVM.Lite do
 
   defp encode_bytes(bin) when is_binary(bin) do
     <<byte_size(bin)::32-big-unsigned, bin::binary>>
+  end
+
+  defp maybe_put_priv_fallback_env(env) do
+    if List.keymember?(env, "BEAVER_LLVM_FALLBACK_LIB", 0) do
+      env
+    else
+      case priv_libllvm_path() do
+        nil -> env
+        path -> [{"BEAVER_LLVM_FALLBACK_LIB", path} | env]
+      end
+    end
+  end
+
+  defp priv_libllvm_path do
+    case :code.priv_dir(:beaver) do
+      dir when is_list(dir) ->
+        lib_name = if match?({:unix, :darwin}, :os.type()), do: "libLLVM.dylib", else: "libLLVM.so"
+        candidate = Path.join([List.to_string(dir), "lib", lib_name])
+        if File.regular?(candidate), do: candidate, else: nil
+
+      _ ->
+        nil
+    end
   end
 
   defp resolve_out_path(opts) do

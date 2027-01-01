@@ -279,7 +279,7 @@ static void *resolve_and_open_libllvm(
     }
   }
 
-  /* 5. Optional LLVM_SYSPATH auto-discovery (e.g. CI prebuilt LLVM) and sibling checkout. */
+  /* 5. Optional fallback auto-discovery (LLVM_SYSPATH, BEAVER_LLVM_FALLBACK_LIB, sibling checkout). */
   const char *syspath = getenv("LLVM_SYSPATH");
   if (syspath && *syspath) {
     char path[1024];
@@ -291,6 +291,15 @@ static void *resolve_and_open_libllvm(
     void *h = try_dlopen_path(path, NULL);
     if (h) {
       *resolved_path_out = bvl_strdup(path);
+      return h;
+    }
+  }
+
+  const char *fallback_lib = getenv("BEAVER_LLVM_FALLBACK_LIB");
+  if (fallback_lib && *fallback_lib) {
+    void *h = try_dlopen_path(fallback_lib, NULL);
+    if (h) {
+      *resolved_path_out = bvl_strdup(fallback_lib);
       return h;
     }
   }
