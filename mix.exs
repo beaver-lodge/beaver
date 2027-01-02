@@ -87,6 +87,7 @@ defmodule Beaver.MixProject do
       groups_for_modules: [
         DSL: [
           Beaver,
+          Beaver.Builder,
           Beaver.Env,
           Beaver.Pattern,
           ~r/^Beaver\.Pattern\.Native/,

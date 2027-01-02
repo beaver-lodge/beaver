@@ -300,4 +300,36 @@ defmodule Beaver do
       "`>>>` operator is expected to be transformed away. Maybe you forget to put the expression inside the Beaver.mlir/1 macro's do block?"
     )
   end
+
+  @doc """
+  Runs `fun.(ctx, module)` inside a scoped `MLIR.Context` and `MLIR.Module`,
+  always destroying the module before the context.
+
+  When given an MLIR text string as the first argument, parses and verifies it
+  with `MLIR.Module.create!/2`; otherwise creates an empty module.
+  """
+  @spec with_ir((MLIR.Context.t(), MLIR.Module.t() -> result)) :: result when result: var
+  def with_ir(fun) when is_function(fun, 2), do: with_ir([], fun)
+
+  @spec with_ir(String.t() | keyword(), (MLIR.Context.t(), MLIR.Module.t() -> result)) :: result when result: var
+  def with_ir(mlir_text, fun) when is_binary(mlir_text) and is_function(fun, 2),
+    do: with_ir(mlir_text, [], fun)
+
+  def with_ir(ctx_opts, fun) when is_list(ctx_opts) and is_function(fun, 2) do
+    MLIR.Context.with_context(ctx_opts, fn ctx ->
+      MLIR.Module.with_module(ctx, fn mod ->
+        fun.(ctx, mod)
+      end)
+    end)
+  end
+
+  @spec with_ir(String.t(), keyword(), (MLIR.Context.t(), MLIR.Module.t() -> result)) :: result when result: var
+  def with_ir(mlir_text, ctx_opts, fun)
+      when is_binary(mlir_text) and is_list(ctx_opts) and is_function(fun, 2) do
+    MLIR.Context.with_context(ctx_opts, fn ctx ->
+      MLIR.Module.with_module(ctx, mlir_text, fn mod ->
+        fun.(ctx, mod)
+      end)
+    end)
+  end
 end
