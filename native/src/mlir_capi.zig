@@ -1,3 +1,4 @@
+const std = @import("std");
 pub const c = @import("prelude.zig").c;
 const kinda = @import("kinda");
 const e = kinda.erl_nif;
@@ -8,24 +9,6 @@ fn NativeKind(comptime t: type, comptime n: []const u8) type {
     const nativeModPrefix = "Elixir.Beaver.Native.";
     return kinda.ResourceKind(t, nativeModPrefix ++ n);
 }
-pub const ISize = NativeKind(isize, "ISize");
-pub const OpaquePtr = NativeKind(?*anyopaque, "OpaquePtr");
-pub const Bool = NativeKind(bool, "Bool");
-pub const CInt = NativeKind(c_int, "CInt");
-pub const F64 = NativeKind(f64, "F64");
-pub const I32 = NativeKind(i32, "I32");
-pub const I64 = NativeKind(i64, "I64");
-pub const CUInt = NativeKind(c_uint, "CUInt");
-pub const F32 = NativeKind(f32, "F32");
-pub const U64 = NativeKind(u64, "U64");
-pub const U32 = NativeKind(u32, "U32");
-pub const U16 = NativeKind(u16, "U16");
-pub const I8 = NativeKind(i8, "I8");
-pub const I16 = NativeKind(i16, "I16");
-pub const U8 = NativeKind(u8, "U8");
-pub const USize = NativeKind(usize, "USize");
-pub const OpaqueArray = NativeKind(?*const anyopaque, "OpaqueArray");
-pub const StringArray = NativeKind([*c][*c]const u8, "StringArray");
 pub const ElixirNameSpacePrefix = "Elixir.Beaver.MLIR.";
 fn MLIRKind(comptime n: []const u8) type {
     return kinda.ResourceKind(@field(c, "Mlir" ++ n), ElixirNameSpacePrefix ++ n);
@@ -162,7 +145,42 @@ pub const PatternDescriptorOpInterfaceCallbacks = MLIRKind("PatternDescriptorOpI
 pub const TransformOptions = MLIRKind("TransformOptions");
 pub const LLVMThreadPool = MLIRKind2("MlirLlvmThreadPool", "LLVMThreadPool");
 pub const OperationState = MLIRKind2("MlirOperationState", "Operation.State");
-pub const allKinds = .{ Pass, LogicalResult, StringRef, Context, Location, ISize, Attribute, OpaquePtr, ShapedTypeComponentsCallback, TypeID, TypesCallback, Bool, Operation, IntegerSet, AffineExpr, StringCallback, DialectHandle, CInt, AffineMap, SparseTensorLevelType, F64, Type, I32, I64, CUInt, DialectRegistry, DiagnosticHandlerID, DiagnosticHandler, DiagnosticHandlerDeleteUserData, Diagnostic, DiagnosticSeverity, F32, U64, U32, U16, I16, U8, I8, USize, UnmanagedDenseResourceElementsAttrGetDeleteCallback, OpaqueArray, StringArray, NamedAttribute, PassManager, RewritePattern, RewritePatternSet, RewritePatternCallbacks, ConversionTarget, ConversionPattern, ConversionPatternRewriter, TypeConverter, ConversionConfig, Region, Module, ExecutionEngine, GenericCallback, ExternalPassConstruct, ExternalPassRun, Identifier, OperationState, SymbolTable, Value, Block, Dialect, ExternalPass, ExternalPassCallbacks, OpPassManager, AffineMapCompressUnusedSymbolsPopulateResult, SymbolTableWalkSymbolTablesCallback, OpOperand, AsmState, OperationWalkCallback, WalkOrder, BytecodeWriterConfig, OpPrintingFlags, LLVMRawFdOStream, LLVMThreadPool, TypeIDAllocator, DynamicOpTrait, DynamicOpTraitCallbacks, DynamicTypeDefinition, DynamicAttrDefinition, MemoryEffectInstancesList, TransformResults, TransformRewriter, TransformState, TransformOpInterfaceCallbacks, PatternDescriptorOpInterfaceCallbacks, TransformOptions, RewriterBase, FrozenRewritePatternSet, PDLPatternModule, GreedyRewriteDriverConfig, string_ref.Printer.ResourceKind, LinalgContractionDimensions, LinalgConvolutionDimensions, PDLValue, PDLResultList, PDLRewriteFunction, PatternRewriter, ConditionallySpeculatableOpInterfaceCallbacks, DominanceInfo, IRMapping, MemoryEffect, MemoryEffectInstance, OpOperandReplaceFilterCallback, PostDominanceInfo, RewriterBaseInsertPoint, SideEffectResource, TypeConverter1ToNConversionCallback, TypeConverter1ToNTargetMaterializationCallback, TypeConverterConversionResults, TypeConverterSourceMaterializationCallback, TypeConverterTargetMaterializationCallback };
+pub const ISize = NativeKind(isize, "ISize");
+pub const OpaquePtr = NativeKind(?*anyopaque, "OpaquePtr");
+pub const Bool = NativeKind(bool, "Bool");
+pub const CInt = NativeKind(c_int, "CInt");
+pub const F64 = NativeKind(f64, "F64");
+pub const I32 = NativeKind(i32, "I32");
+pub const I64 = NativeKind(i64, "I64");
+pub const CUInt = NativeKind(c_uint, "CUInt");
+pub const F32 = NativeKind(f32, "F32");
+pub const U64 = NativeKind(u64, "U64");
+pub const U32 = NativeKind(u32, "U32");
+pub const U16 = NativeKind(u16, "U16");
+pub const I16 = NativeKind(i16, "I16");
+pub const U8 = NativeKind(u8, "U8");
+pub const I8 = NativeKind(i8, "I8");
+pub const USize = NativeKind(usize, "USize");
+pub const OpaqueArray = NativeKind(?*const anyopaque, "OpaqueArray");
+pub const StringArray = NativeKind([*c][*c]const u8, "StringArray");
+pub const Printer = string_ref.Printer.ResourceKind;
+
+fn collectAllKinds() []const type {
+    @setEvalBranchQuota(20000);
+    const skipped = [_][]const u8{ "c", "root_module", "ElixirNameSpacePrefix", "allKinds", "ResourceSlots", "EntriesOfKinds", "open_all" };
+    var kinds: []const type = &.{};
+    outer: for (@typeInfo(@This()).@"struct".decls) |decl| {
+        for (skipped) |entry| if (std.mem.eql(u8, decl.name, entry)) continue :outer;
+        const val = @field(@This(), decl.name);
+        if (@TypeOf(val) == type and @typeInfo(val) == .@"struct" and @hasDecl(val, "slots") and @hasDecl(val, "nifs")) {
+            kinds = kinds ++ &[_]type{val};
+        }
+    }
+    return kinds;
+}
+
+pub const allKinds = collectAllKinds()[0..collectAllKinds().len].*;
+
 /// Kinds that share ERTS resource types with another kind. The alias target
 /// opens the slot; the alias kind only copies the handle so terms made through
 /// either name fetch the same native data.
@@ -173,55 +191,27 @@ const kindAliases = .{
     .{ DiagnosticHandlerID, U64 },
     .{ SparseTensorLevelType, U64 },
 };
-/// Every resource slot opened by this module, in a stable name order, plus
-/// the shared internal kinds and the callback reply token. The core partition
-/// publishes these handles by name for the leaf partitions; each partition
-/// builds its own registry instance because comptime values do not cross DSO
-/// boundaries, but the slot names and order are identical.
-pub const resourceSlots = blk: {
-    const internal_kinds = .{ kinda.Internal.OpaquePtr, kinda.Internal.OpaqueArray, kinda.Internal.USize, kinda.Internal.OpaqueStruct };
-    var tuple: []const kinda.ResourceSlot = &.{};
-    for (allKinds) |k| {
-        tuple = tuple ++ &k.slots;
-    }
-    for (internal_kinds) |k| {
-        tuple = tuple ++ &k.slots;
-    }
-    const reply_token_slots = [_]kinda.ResourceSlot{
-        .{ .name = kinda.callback_runtime.ReplyToken.resource_name, .t = &kinda.callback_runtime.ReplyToken.resource.resource_type, .dtor = beam.destroy_do_nothing },
-    };
-    tuple = tuple ++ &reply_token_slots;
-    break :blk tuple;
+
+const internalKinds = [_]type{
+    kinda.Internal.OpaquePtr,
+    kinda.Internal.OpaqueArray,
+    kinda.Internal.USize,
+    kinda.Internal.OpaqueStruct,
 };
-pub fn openKindFast(env: beam.env, comptime k: type) void {
-    const has_custom_dtor = comptime (@typeInfo(k.T) == .@"struct" and @hasDecl(k.T, "destroy"));
-    inline for (k.slots, 0..) |slot, idx| {
-        slot.t.* = if (idx == 0 and has_custom_dtor)
-            kinda.nifApi("enif_open_resource_type")(env, null, slot.name.ptr, slot.dtor, e.ERL_NIF_RT_CREATE | e.ERL_NIF_RT_TAKEOVER, null)
-        else
-            kinda.nifApi("enif_open_resource_type")(env, null, slot.name.ptr, null, e.ERL_NIF_RT_CREATE | e.ERL_NIF_RT_TAKEOVER, null);
-    }
-    if (comptime @typeInfo(k.T) == .@"struct" and @hasDecl(k.T, "resource_type")) {
-        k.T.resource_type = k.resource.t;
-    }
-}
+
+pub const ResourceSlots = kinda.partition.ResourceSlots(
+    allKinds ++ internalKinds,
+    .{
+        kinda.ResourceSlot{
+            .name = kinda.callback_runtime.ReplyToken.resource_name,
+            .t = &kinda.callback_runtime.ReplyToken.resource.resource_type,
+            .dtor = null,
+        },
+    },
+);
+
+pub const EntriesOfKinds = kinda.partition.KindEntries(allKinds).nifs;
+
 pub fn open_all(env: beam.env) void {
-    inline for (allKinds) |k| {
-        openKindFast(env, k);
-    }
-    inline for (kindAliases) |pair| {
-        kinda.aliasKind(pair[0], pair[1]);
-    }
-}
-const EntriesT = [allKinds.len * kinda.numOfNIFsPerKind]e.ErlNifFunc;
-pub const EntriesOfKinds = getEntries();
-fn getEntries() EntriesT {
-    var ret: EntriesT = undefined;
-    @setEvalBranchQuota(8000);
-    for (allKinds, 0..) |k, i| {
-        for (0..kinda.numOfNIFsPerKind) |j| {
-            ret[i * kinda.numOfNIFsPerKind + j] = k.nifs[j];
-        }
-    }
-    return ret;
+    kinda.partition.openKinds(env, allKinds, kindAliases);
 }

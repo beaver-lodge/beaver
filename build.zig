@@ -13,7 +13,7 @@ fn resolveLlvmConfigPath(b: *std.Build) []const u8 {
         }) catch "llvm-config";
 }
 
-fn createCapiModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, mlir_include_dir: []const u8) *std.Build.Module {
+fn createCapiModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, mlir_include_dir: []const u8, kinda_lib: std.Build.LazyPath) *std.Build.Module {
     const header_generator = b.addSystemCommand(&.{"elixir"});
     // Header discovery must observe additions and removals in both include trees.
     header_generator.has_side_effects = true;
@@ -37,6 +37,8 @@ fn createCapiModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: s
 
     const manifest_generator = b.addSystemCommand(&.{"elixir"});
     manifest_generator.addFileArg(b.path("native/tools/capi/gen_manifest.exs"));
+    manifest_generator.addArg("--kinda-lib");
+    manifest_generator.addDirectoryArg(kinda_lib);
     manifest_generator.addArg("--ast");
     manifest_generator.addFileArg(capi_ast);
     manifest_generator.addArg("--declaration");
@@ -225,14 +227,13 @@ pub fn build(b: *std.Build) void {
     // add install path to search prefixes because CMake will shared this path as its install prefix
     b.addSearchPrefix(b.install_path);
 
-    const capi_module = createCapiModule(b, target, optimize, mlir_include_dir);
+    const kinda = b.dependency("kinda", .{});
+    const kinda_module = kinda.module("kinda");
+    const capi_module = createCapiModule(b, target, optimize, mlir_include_dir, kinda.path("lib"));
     const cmake_step = createCMakeStep(b, llvm_cmake_dir, mlir_cmake_dir, optimize);
     // ODS extraction step (depends on cmake_build)
     const ods_extraction_step = createODSExtractionStep(b, generated_dir, mlir_include_dir, cmake_step);
     b.getInstallStep().dependOn(ods_extraction_step);
-
-    const kinda = b.dependency("kinda", .{});
-    const kinda_module = kinda.module("kinda");
     if (os == .windows) {
         // erl_nif.h maps enif_* onto the WinDynNifCallbacks table with macros
         // that translate-c cannot represent; take the plain extern
@@ -305,7 +306,7 @@ pub fn build(b: *std.Build) void {
             .name = "beaver_enif_shim",
             .linkage = .dynamic,
             .root_module = b.createModule(.{
-                .root_source_file = b.path("native/src/windows_enif.zig"),
+                .root_source_file = kinda.path("src/windows_enif.zig"),
                 .target = target,
                 .optimize = optimize,
             }),
@@ -332,7 +333,7 @@ pub fn build(b: *std.Build) void {
         for ([_]*std.Build.Step.Compile{ core_lib, callback_bridge_lib, lib }) |artifact| {
             artifact.root_module.linkLibrary(enif_shim);
         }
-        // resource_sync.zig, compiled into the non-core partitions, calls
+        // Non-core partitions sync shared resource handles via
         // core_resource_type_by_name exported by the core partition. DLL
         // imports need an explicit record, unlike the flat runtime symbol
         // resolution that dylibs get on Unix.

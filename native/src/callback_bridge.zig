@@ -12,26 +12,11 @@ const MemoryEffectsDispatcher = kinda.callback_runtime.Dispatcher(.{"get_effects
 const TransformDispatcher = kinda.callback_runtime.Dispatcher(.{ "apply", "allows_repeated_handle_operands" });
 const PatternDescriptorDispatcher = kinda.callback_runtime.Dispatcher(.{ "populate_patterns", "populate_patterns_with_state" });
 const DynamicTraitDispatcher = kinda.callback_runtime.Dispatcher(.{ "verify", "verify_regions" });
-fn notifyReleased(recipient: beam.pid) void {
-    const environment = e.enif_alloc_env() orelse return;
-    defer e.enif_free_env(environment);
-    _ = beam.send_advanced(null, recipient, environment, beam.make_atom(environment, "external_interface_released"));
-}
-fn releaseModel(comptime State: type, self: *State) void {
-    if (self.model_released.cmpxchgStrong(false, true, .acq_rel, .acquire) == null)
-        e.enif_release_resource(self);
-}
-fn attachmentTerm(comptime State: type, environment: beam.env, dispatcher_id: beam.term, state: *State) beam.term {
-    // Keep the reference returned by enif_alloc_resource for the MLIR model.
-    // enif_make_resource adds an independent BEAM-term reference. If the
-    // attachment process dies and drops that term, the model reference keeps
-    // both this state and its dispatcher alive until the model destructor calls
-    // releaseModel. Do not release the allocation reference here.
-    var terms = [_]beam.term{ dispatcher_id, e.enif_make_resource(environment, state) };
-    return beam.make_tuple(environment, &terms);
+fn Attachment(comptime State: type) type {
+    return kinda.callback_adapter.AttachmentResource(State, "external_interface_released");
 }
 const SpeculatabilityState = struct {
-    const resource_name = "Beaver.MLIR.ConditionallySpeculatable.FallbackState";
+    pub const resource_name = "Beaver.MLIR.ConditionallySpeculatable.FallbackState";
     dispatcher: *SpeculatabilityDispatcher,
     model_released: std.atomic.Value(bool) = .init(false),
     fn getSpeculatability(operation: mlir_capi.Operation.T, user_data: ?*anyopaque) callconv(.c) c.MlirSpeculatability {
@@ -42,7 +27,7 @@ const SpeculatabilityState = struct {
     }
 };
 const MemoryEffectsState = struct {
-    const resource_name = "Beaver.MLIR.MemoryEffects.FallbackState";
+    pub const resource_name = "Beaver.MLIR.MemoryEffects.FallbackState";
     dispatcher: *MemoryEffectsDispatcher,
     model_released: std.atomic.Value(bool) = .init(false),
     fn appendConservativeEffect(effects: mlir_capi.MemoryEffectInstancesList.T) void {
@@ -71,7 +56,7 @@ const MemoryEffectsState = struct {
     }
 };
 const TransformState = struct {
-    const resource_name = "Beaver.MLIR.TransformOpInterface.FallbackState";
+    pub const resource_name = "Beaver.MLIR.TransformOpInterface.FallbackState";
     dispatcher: *TransformDispatcher,
     model_released: std.atomic.Value(bool) = .init(false),
     fn apply(operation: mlir_capi.Operation.T, rewriter: mlir_capi.TransformRewriter.T, results: mlir_capi.TransformResults.T, state: mlir_capi.TransformState.T, user_data: ?*anyopaque) callconv(.c) c.MlirDiagnosedSilenceableFailure {
@@ -88,7 +73,7 @@ const TransformState = struct {
     }
 };
 const PatternDescriptorState = struct {
-    const resource_name = "Beaver.MLIR.PatternDescriptorOpInterface.FallbackState";
+    pub const resource_name = "Beaver.MLIR.PatternDescriptorOpInterface.FallbackState";
     dispatcher: *PatternDescriptorDispatcher,
     model_released: std.atomic.Value(bool) = .init(false),
     fn populatePatterns(operation: mlir_capi.Operation.T, patterns: mlir_capi.RewritePatternSet.T, user_data: ?*anyopaque) callconv(.c) void {
@@ -101,7 +86,7 @@ const PatternDescriptorState = struct {
     }
 };
 const DynamicTraitState = struct {
-    const resource_name = "Beaver.MLIR.Trait.DynamicState";
+    pub const resource_name = "Beaver.MLIR.Trait.DynamicState";
     dispatcher: *DynamicTraitDispatcher,
     model_released: std.atomic.Value(bool) = .init(false),
     fn invokeVerifier(self: *@This(), comptime callback: []const u8, operation: mlir_capi.Operation.T) mlir_capi.LogicalResult.T {
@@ -126,77 +111,45 @@ const DynamicTraitState = struct {
         return self.invokeVerifier("verify_regions", operation);
     }
 };
-fn constructModel(_: ?*anyopaque) callconv(.c) void {}
-fn destructModel(comptime State: type) fn (?*anyopaque) callconv(.c) void {
-    return struct {
-        fn destruct(object: ?*anyopaque) callconv(.c) void {
-            const self: *State = @ptrCast(@alignCast(object orelse return));
-            notifyReleased(self.dispatcher.handler);
-            releaseModel(State, self);
-        }
-    }.destruct;
-}
-fn stateResource(comptime State: type) type {
-    return kinda.RawResourceType(State, State.resource_name, destroyState(State));
-}
-fn destroyState(comptime State: type) fn (beam.env, ?*anyopaque) callconv(.c) void {
-    return struct {
-        fn destroy(_: beam.env, object: ?*anyopaque) callconv(.c) void {
-            // This runs only after the model-owned reference and every BEAM
-            // term reference are gone, so no native callback can still reach
-            // the dispatcher.
-            const self: *State = @ptrCast(@alignCast(object orelse return));
-            self.dispatcher.deinit();
-        }
-    }.destroy;
-}
-fn allocateState(comptime State: type, comptime callbacks: anytype, comptime required: usize, environment: beam.env, args: []const beam.term) !*State {
-    const Dispatcher = @typeInfo(@FieldType(State, "dispatcher")).pointer.child;
-    const dispatcher = try Dispatcher.initWithOptions(try beam.self(environment), callback_args.fixedOptions(Dispatcher, try beam.get_u64(environment, args[callbacks.len])));
-    errdefer dispatcher.deinit();
-    inline for (callbacks, 0..) |name, index| {
-        if (index < required or !beam.is_nil2(environment, args[index])) dispatcher.setCallback(name, args[index]);
-    }
-    const state = stateResource(State).alloc() catch return error.FailedToAllocateExternalInterfaceState;
-    state.* = .{ .dispatcher = dispatcher };
-    return state;
-}
 // Every fallback transfers the allocation reference to MLIR and returns a
 // separate BEAM reference. Only the state-aware descriptor hook is nullable.
 fn Fallback(comptime State: type, comptime callbacks: anytype, comptime Attach: anytype, comptime methods: anytype) type {
     return struct {
         fn attach(environment: beam.env, _: c_int, args: [*c]const beam.term) !beam.term {
+            const A = Attachment(State);
+            const Dispatcher = @typeInfo(@FieldType(State, "dispatcher")).pointer.child;
             const context = try mlir_capi.Context.resource.fetch(environment, args[0]);
             const name = try string_ref.get_binary_as_string_ref(environment, args[1]);
-            const state = try allocateState(State, callbacks, 1, environment, args[2 .. 3 + callbacks.len]);
+            const state = A.allocate(callbacks, 1, environment, args[2 .. 2 + callbacks.len], callback_args.fixedOptions(Dispatcher, try beam.get_u64(environment, args[2 + callbacks.len]))) catch return error.FailedToAllocateExternalInterfaceState;
             var model: @typeInfo(@TypeOf(Attach)).@"fn".params[2].type.? = undefined;
-            model.construct = constructModel;
-            model.destruct = destructModel(State);
+            model.construct = A.construct;
+            model.destruct = A.destruct;
             model.userData = state;
             inline for (std.meta.fields(@TypeOf(methods))) |field| @field(model, field.name) = @field(methods, field.name);
             if (State == PatternDescriptorState and !state.dispatcher.hasCallback("populate_patterns_with_state"))
                 model.populatePatternsWithState = null;
             c.beaverExecutionMarkCallbacks(context);
             Attach(context, name, model);
-            return attachmentTerm(State, environment, state.dispatcher.copyId(environment), state);
+            return A.makeTerm(environment, state);
         }
     };
 }
 fn attachDynamicTrait(environment: beam.env, _: c_int, args: [*c]const beam.term) !beam.term {
+    const A = Attachment(DynamicTraitState);
     const context = try mlir_capi.Context.resource.fetch(environment, args[0]);
     c.beaverExecutionMarkCallbacks(context);
     const operation_name = try string_ref.get_binary_as_string_ref(environment, args[1]);
     const type_id = try mlir_capi.TypeID.resource.fetch(environment, args[2]);
-    const state = try allocateState(DynamicTraitState, .{ "verify", "verify_regions" }, 0, environment, args[3..6]);
+    const state = A.allocate(.{ "verify", "verify_regions" }, 0, environment, args[3..5], callback_args.fixedOptions(DynamicTraitDispatcher, try beam.get_u64(environment, args[5]))) catch return error.FailedToAllocateExternalInterfaceState;
     // Add the BEAM-term reference before handing the allocation reference to
     // MLIR. A failed insertion destroys the trait synchronously; the term then
     // keeps the state alive until this NIF returns and its environment clears.
-    const result = attachmentTerm(DynamicTraitState, environment, state.dispatcher.copyId(environment), state);
+    const result = A.makeTerm(environment, state);
     const trait = c.mlirDynamicOpTraitCreate(
         type_id,
         .{
-            .construct = constructModel,
-            .destruct = destructModel(DynamicTraitState),
+            .construct = A.construct,
+            .destruct = A.destruct,
             .verifyTrait = DynamicTraitState.verify,
             .verifyRegionTrait = DynamicTraitState.verifyRegions,
         },
@@ -209,10 +162,7 @@ fn attachDynamicTrait(environment: beam.env, _: c_int, args: [*c]const beam.term
 const States = .{ SpeculatabilityState, MemoryEffectsState, TransformState, PatternDescriptorState, DynamicTraitState };
 fn releaseExternalInterface(environment: beam.env, _: c_int, args: [*c]const beam.term) !beam.term {
     inline for (States) |State| {
-        if (stateResource(State).fetch(environment, args[0])) |state| {
-            releaseModel(State, state);
-            return beam.make_ok(environment);
-        } else |_| {}
+        if (Attachment(State).tryReleaseTerm(environment, args[0])) return beam.make_ok(environment);
     }
     return error.InvalidExternalInterfaceState;
 }
@@ -293,7 +243,7 @@ fn transformStateParams(environment: beam.env, _: c_int, args: [*c]const beam.te
     return collectTransformState(mlir_capi.Attribute, c.mlirTransformStateForEachParam, environment, args);
 }
 pub fn open(environment: beam.env) void {
-    inline for (States) |State| stateResource(State).open(environment);
+    inline for (States) |State| Attachment(State).open(environment);
 }
 pub const nifs = .{
     prelude.beaverRawNIF(@This(), "conditionally_speculatable_attach_fallback_model", 4),

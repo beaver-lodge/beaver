@@ -202,6 +202,50 @@ defmodule Beaver.MLIR.CAPI.ManifestTest do
     refute File.exists?(Path.join(priv_dir, "generated/wrapper.zig"))
   end
 
+  test "Elixir and Zig resource-kind registries stay in 1-to-1 parity" do
+    mlir_capi_zig = File.read!(Path.join(__DIR__, "../native/src/mlir_capi.zig"))
+    unranked_zig = File.read!(Path.join(__DIR__, "../native/src/unranked_memref_descriptor.zig"))
+
+    zig_mlir =
+      Regex.scan(~r/MLIRKind\("([^"]+)"\)/, mlir_capi_zig)
+      |> Enum.map(fn [_, name] -> Module.concat(Beaver.MLIR, name) end)
+
+    zig_mlir2 =
+      Regex.scan(~r/MLIRKind2\("[^"]+",\s*"([^"]+)"\)/, mlir_capi_zig)
+      |> Enum.map(fn [_, name] -> Module.concat(Beaver.MLIR, name) end)
+
+    zig_native =
+      Regex.scan(~r/NativeKind\([^,]+,\s*"([^"]+)"\)/, mlir_capi_zig)
+      |> Enum.map(fn [_, name] -> Module.concat(Beaver.Native, name) end)
+
+    zig_extra =
+      for {source, mod} <- [
+            {mlir_capi_zig, Beaver.Printer},
+            {unranked_zig, Beaver.MLIR.UnrankedMemRefDescriptor}
+          ],
+          String.contains?(source, "ResourceKind"),
+          do: mod
+
+    zig_kinds = MapSet.new(zig_mlir ++ zig_mlir2 ++ zig_native ++ zig_extra)
+    elixir_kinds = Beaver.MLIR.CAPI.Kinds.kinds() |> MapSet.new(& &1.module_name)
+
+    assert elixir_kinds == zig_kinds
+
+    for mod <- Beaver.MLIR.CAPI.Kinds.struct_kind_modules() do
+      assert Code.ensure_loaded?(mod), "expected resource kind module #{inspect(mod)} to be compiled"
+      assert function_exported?(mod, :__struct__, 0), "expected #{inspect(mod)} to define a struct"
+    end
+  end
+
+  test "handwritten NIF declarations are integrated into Kinda.CodeGen surfaces" do
+    raw = CAPI.Raw.__info__(:functions) |> MapSet.new()
+    public = CAPI.__info__(:functions) |> MapSet.new()
+    handwritten = Beaver.MLIR.CAPI.Handwritten.functions() |> MapSet.new()
+
+    assert MapSet.subset?(handwritten, raw)
+    assert MapSet.subset?(handwritten, public)
+  end
+
   defp arity(%{params: params}) when is_list(params), do: length(params)
   defp arity(%{params: arity}), do: arity
 end

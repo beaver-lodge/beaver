@@ -5,8 +5,8 @@
     .minimum_zig_version = "0.16.0",
     .dependencies = .{
         .kinda = .{
-            .url = "https://codeload.github.com/beaver-lodge/kinda/tar.gz/cb5a5021b1f7538ace89936f0449b4ef827c5a71",
-            .hash = "kinda-0.11.0-dev-ghcZCX7JAQAUTfcKNw06HoJbiMbw9KDcDh7oBvIECuzu",
+            .url = "https://codeload.github.com/beaver-lodge/kinda/tar.gz/62ad4245aff6f5ff4f22870ee72ade850a73f2ee",
+            .hash = "kinda-0.12.0-dev-ghcZCToeAwD0LpzCgH0K_0i_bxBaFQl6-77UNCUZdb7g",
         },
     },
     .paths = .{""},

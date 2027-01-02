@@ -26,10 +26,7 @@ const CallbackDispatcher = struct {
     }
     fn clone(userData: ?*anyopaque) callconv(.c) ?*anyopaque {
         const this: *RuntimeDispatcher = @ptrCast(@alignCast(userData));
-        const new_dispatcher = (if (@hasDecl(RuntimeDispatcher, "cloneWithOwnership"))
-            this.cloneWithOwnership(.bind_once)
-        else
-            this.clone()) catch unreachable;
+        const new_dispatcher = this.cloneWithOwnership(.bind_once) catch unreachable;
         const temp_env = e.enif_alloc_env() orelse unreachable;
         const response = callback_args.invokeTerms(new_dispatcher, "clone", temp_env, .{this.copyId(temp_env)}) catch unreachable;
         if (!response.success) @panic("Fail to clone a pass implemented in Elixir");

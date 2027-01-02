@@ -25,12 +25,5 @@ defmodule Beaver.MLIR.CAPI do
   # implementation files are tracked independently by the native build.
   @external_resource Beaver.MLIR.CAPI.CodeGen.declaration_manifest_path()
 
-  for {name, arity} <- Beaver.MLIR.CAPI.Handwritten.functions() do
-    args = Macro.generate_arguments(arity, __MODULE__)
-    call = {{:., [], [__MODULE__.Raw, name]}, [], args}
-
-    def unquote(name)(unquote_splicing(args)), do: unquote(call)
-  end
-
   defdelegate load_nif(), to: __MODULE__.Raw
 end
