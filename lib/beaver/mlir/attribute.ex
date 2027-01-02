@@ -19,6 +19,23 @@ defmodule Beaver.MLIR.Attribute do
     end
   end
 
+  @doc """
+  Parses an MLIR attribute string, returning `{:ok, attribute}` or `{:error, diagnostics}`.
+
+  When `:ctx` is omitted, returns a `%Beaver.Deferred{}` value.
+  """
+  @spec parse(String.t(), keyword()) ::
+          {:ok, t()} | {:error, [MLIR.Diagnostic.Entry.t()]} | Deferred.t()
+  def parse(attr_str, opts \\ []) when is_binary(attr_str) do
+    Deferred.from_opts(opts, fn ctx ->
+      {attr, diagnostics} = mlirAttributeParseGetWithDiagnostics(ctx, ctx, attr_str)
+
+      if MLIR.null?(attr),
+        do: {:error, MLIR.Diagnostic.to_entries(diagnostics)},
+        else: {:ok, attr}
+    end)
+  end
+
   def get(attr_str, opts \\ []) when is_binary(attr_str) do
     Deferred.from_opts(opts, fn ctx ->
       {attr, diagnostics} = mlirAttributeParseGetWithDiagnostics(ctx, ctx, attr_str)
