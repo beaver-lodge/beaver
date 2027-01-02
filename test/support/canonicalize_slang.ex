@@ -65,6 +65,7 @@ defmodule CanonicalizeSlang do
 
   defop neg(value = any()),
     results: [any()],
+    interfaces: [memory_effects: &__MODULE__.pure_effects/1],
     canonicalize: &__MODULE__.populate_double_neg/2
 
   defop pdl_add(lhs = any(), rhs = any()),
