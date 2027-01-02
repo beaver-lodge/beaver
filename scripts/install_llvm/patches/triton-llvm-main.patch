@@ -36,3 +36,44 @@ diff --git a/lib/Target/LLVMIR/LLVMIRNVPTXTargetInfo.cpp b/lib/Target/LLVMIR/LLV
                       TTI::VectorInstrContext context =
                           TTI::VectorInstrContext::None) const override {
      if (isFreeExtract(opcode, type, index))
+diff --git a/third_party/nvidia/lib/TritonNVIDIAGPUToLLVM/DotOpToLLVM/MMAv2.cpp b/third_party/nvidia/lib/TritonNVIDIAGPUToLLVM/DotOpToLLVM/MMAv2.cpp
+--- a/third_party/nvidia/lib/TritonNVIDIAGPUToLLVM/DotOpToLLVM/MMAv2.cpp
++++ b/third_party/nvidia/lib/TritonNVIDIAGPUToLLVM/DotOpToLLVM/MMAv2.cpp
+@@ -546,7 +546,7 @@
+                                    intOverflow, ptxTypes, std::nullopt);
+     auto intrinsic = NVVM::MmaOp::getIntrinsicID(
+         shape[0], shape[1], shape[2], mma.getB1Op(),
+-        mma.getIntOverflowBehavior(), mma.getLayoutA(), mma.getLayoutB(),
++        mma.getIntOverflowBehavior(), std::nullopt, mma.getLayoutA(), mma.getLayoutB(),
+         *mma.getMultiplicandAPtxType(), *mma.getMultiplicandBPtxType(),
+         mma.accumPtxType(), mma.resultPtxType());
+     declareConvergentMma(mma, intrinsic, rewriter);
+diff --git a/third_party/nvidia/lib/TritonNVIDIAGPUToLLVM/ElementwiseOpToLLVM.cpp b/third_party/nvidia/lib/TritonNVIDIAGPUToLLVM/ElementwiseOpToLLVM.cpp
+--- a/third_party/nvidia/lib/TritonNVIDIAGPUToLLVM/ElementwiseOpToLLVM.cpp
++++ b/third_party/nvidia/lib/TritonNVIDIAGPUToLLVM/ElementwiseOpToLLVM.cpp
+@@ -186,17 +186,20 @@
+       }
+       // The first scalar operand fills the high half of the packed result.
+       result = NVVM::ConvertF32x2ToF8x2Op::create(
+-          rewriter, loc, vec_ty(i8_ty, 2), hi, lo, NVVM::FPRoundingMode::RN,
+-          NVVM::SaturationMode::SATFINITE, false, dstTy);
++          rewriter, loc, vec_ty(i8_ty, 2), hi, lo, Value(),
++          NVVM::FPRoundingMode::RN, NVVM::SaturationMode::SATFINITE, false,
++          dstTy);
+     } else {
+       Value packed = packLLVector(loc, values, rewriter);
+       if (srcTy.isF16()) {
+         result = NVVM::ConvertF16x2ToF8x2Op::create(
+-            rewriter, loc, vec_ty(i8_ty, 2), packed, false, dstTy);
++            rewriter, loc, vec_ty(i8_ty, 2), packed, Value(),
++            NVVM::SaturationMode::SATFINITE, false, dstTy);
+       } else if (srcTy.isBF16()) {
+         result = NVVM::ConvertBF16x2ToF8x2Op::create(
+-            rewriter, loc, vec_ty(i8_ty, 2), packed, NVVM::FPRoundingMode::RN,
+-            NVVM::SaturationMode::SATFINITE, false, dstTy);
++            rewriter, loc, vec_ty(i8_ty, 2), packed, Value(),
++            NVVM::FPRoundingMode::RN, NVVM::SaturationMode::SATFINITE, false,
++            dstTy);
+       } else {
+         result = NVVM::ConvertF8x2ToF16x2Op::create(
+             rewriter, loc, vec_ty(f16_ty, 2), packed, srcTy, false);
