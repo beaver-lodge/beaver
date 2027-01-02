@@ -50,7 +50,7 @@ defmodule CanonicalizeSlangTest do
     first =
       Canonicalization.attach(ctx, "canonicalize_slang.dynamic_target", fn _pattern, op, rewriter, state ->
         input = CAPI.mlirOperationGetOperand(op, 0)
-        RewriterBase.replace_op_with_values(PatternRewriter.as_base(rewriter), op, [input])
+        RewriterBase.replace_op(PatternRewriter.as_base(rewriter), op, [input])
         {:ok, state}
       end)
 

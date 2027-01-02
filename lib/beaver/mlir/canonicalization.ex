@@ -95,11 +95,13 @@ defmodule Beaver.MLIR.Canonicalization do
   defp validate_spec!(spec), do: validate_entry!(spec)
 
   defp validate_entry!(entry) do
-    unless valid_entry?(entry) do
-      raise ArgumentError,
-            "invalid canonicalization declaration: #{inspect(entry)}; expected a populate callback (arity 1 or 2), " <>
-              "match_and_rewrite/4, pattern module, native pattern program/descriptor, {:pdl, ...}, or non-empty list"
-    end
+    unless valid_entry?(entry), do: raise_invalid_entry!(entry)
+  end
+
+  defp raise_invalid_entry!(entry) do
+    raise ArgumentError,
+          "invalid canonicalization declaration: #{inspect(entry)}; expected a populate callback (arity 1 or 2), " <>
+            "match_and_rewrite/4, pattern module, native pattern program/descriptor, {:pdl, ...}, or non-empty list"
   end
 
   defp valid_entry?(fun) when is_function(fun, 1) or is_function(fun, 2) or is_function(fun, 4), do: true
@@ -137,7 +139,7 @@ defmodule Beaver.MLIR.Canonicalization do
 
   defp compile_entry!(_op_name, {root, pattern}), do: compile_rooted!(root, pattern)
   defp compile_entry!(op_name, mod) when is_module_atom(mod), do: compile_module!(op_name, mod)
-  defp compile_entry!(_op_name, other), do: validate_entry!(other)
+  defp compile_entry!(_op_name, other), do: raise_invalid_entry!(other)
 
   defp compile_rooted!(root, %Beaver.Pattern.Native.Descriptor{} = descriptor),
     do: &add_pattern(&1, root, descriptor, &2)
@@ -152,7 +154,7 @@ defmodule Beaver.MLIR.Canonicalization do
     &add_pattern(&1, root, mod, &2)
   end
 
-  defp compile_rooted!(_root, other), do: validate_entry!(other)
+  defp compile_rooted!(_root, other), do: raise_invalid_entry!(other)
 
   defp compile_module!(op_name, mod) do
     Code.ensure_loaded?(mod)

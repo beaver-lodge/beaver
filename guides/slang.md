@@ -250,7 +250,7 @@ defmodule FoldSlang do
   def elim_identity(_pattern, op, rewriter, state) do
     input = CAPI.mlirOperationGetOperand(op, 0)
     base = PatternRewriter.as_base(rewriter)
-    RewriterBase.replace_op_with_values(base, op, [input])
+    RewriterBase.replace_op(base, op, [input])
     {:ok, state}
   end
 
