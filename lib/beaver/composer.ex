@@ -187,6 +187,14 @@ defmodule Beaver.Composer do
   def profile(composer, opts \\ []),
     do: Beaver.Execution.Profile.capture(fn profile -> run(composer, Keyword.put(opts, :profile, profile)) end)
 
+  @doc """
+  Runs `composer` stage-by-stage and returns a structured `%Beaver.Composer.Trace{}`
+  capturing per-stage fingerprints, op counts, timing, diagnostics, optional
+  optimization remarks, and bounded IR snapshots.
+  """
+  @spec trace(t() | operation(), keyword()) :: __MODULE__.Trace.t()
+  def trace(composer_or_op, opts \\ []), do: __MODULE__.Trace.run(composer_or_op, opts)
+
   defp run_native(%__MODULE__{op: op} = composer, opts) do
     print = Keyword.get(opts, :print)
 

@@ -44,9 +44,7 @@ constant; it does not compile or execute a function.
 use Beaver
 alias Beaver.MLIR.Dialect.Arith
 
-ctx = MLIR.Context.create()
-
-try do
+MLIR.Context.with_context(fn ctx ->
   ir =
     mlir ctx: ctx do
       module do
@@ -54,14 +52,10 @@ try do
       end
     end
 
-  try do
-    ir |> MLIR.verify!() |> MLIR.to_string() |> IO.puts()
-  after
-    MLIR.Module.destroy(ir)
-  end
-after
-  MLIR.Context.destroy(ctx)
-end
+  MLIR.Module.with_module(ir, fn mod ->
+    mod |> MLIR.verify!() |> MLIR.to_string() |> IO.puts()
+  end)
+end)
 ```
 
 The `>>>` operator declares an operation's result types. The enclosing `mlir`
