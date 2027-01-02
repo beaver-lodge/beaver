@@ -40,10 +40,7 @@ pub const nifs = capi_registry.nifs ++
 export const core_nifs: [nifs.len]e.ErlNifFunc = nifs;
 export const core_nifs_len: usize = nifs.len;
 pub fn open_all(env: beam.env) void {
-    mlir_capi.openKindFast(env, kinda.Internal.USize);
-    mlir_capi.openKindFast(env, kinda.Internal.OpaquePtr);
-    mlir_capi.openKindFast(env, kinda.Internal.OpaqueArray);
-    mlir_capi.openKindFast(env, kinda.Internal.OpaqueStruct);
+    kinda.partition.openKinds(env, kinda.Internal.all, .{});
     mlir_capi.open_all(env);
     ir_fast.init(env);
     kinda.callback_runtime.ReplyToken.open(env);
@@ -58,11 +55,7 @@ pub fn register_all_passes() void {
 /// the same resource types: opening the same name twice within one load
 /// creates distinct resource types, so handles must be shared explicitly.
 export fn core_resource_type_by_name(name: [*:0]const u8) ?*anyopaque {
-    const name_slice = std.mem.span(name);
-    inline for (mlir_capi.resourceSlots) |slot| {
-        if (std.mem.eql(u8, name_slice, slot.name)) return @ptrCast(slot.t.*);
-    }
-    return null;
+    return mlir_capi.ResourceSlots.lookupByName(name);
 }
 export fn core_open_all(env: beam.env) void {
     open_all(env);

@@ -12,6 +12,7 @@ const callback_args = @import("callback_args.zig");
 const Values = callback_args.Range(mlir_capi.Value);
 const Types = callback_args.Range(mlir_capi.Type);
 const OptionalType = callback_args.Optional(mlir_capi.Type);
+const HandleProjection = callback_args.HandleProjection;
 const Timestamp = struct {
     pub fn encode(environment: beam.env, _: void) !beam.term {
         return beam.make_i64(environment, systemNs());
@@ -75,21 +76,6 @@ const ProfileMetrics = struct {
 fn systemNs() i64 {
     // The C++ clock is valid on scheduler and arbitrary worker threads.
     return @intCast(c.beaverExecutionClock());
-}
-fn HandleProjection(comptime Kind: type) type {
-    return struct {
-        values: []Kind.T,
-        fn init(environment: beam.env, list: beam.term) !*@This() {
-            const self = try std.heap.smp_allocator.create(@This());
-            errdefer std.heap.smp_allocator.destroy(self);
-            self.* = .{ .values = try callback_args.Range(Kind).decode(environment, list, std.heap.smp_allocator) };
-            return self;
-        }
-        fn deinit(self: *@This()) void {
-            std.heap.smp_allocator.free(self.values);
-            std.heap.smp_allocator.destroy(self);
-        }
-    };
 }
 fn replyHandle(comptime Kind: type, comptime many: bool) type {
     return struct {
