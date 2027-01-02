@@ -65,6 +65,7 @@ defmodule Beaver.MixProject do
       extras: [
         "guides/your-first-beaver-compiler.livemd",
         "guides/architecture.md",
+        "guides/ai-agents.md",
         "guides/passes-and-patterns.md",
         "guides/core-api-migration.md",
         "guides/incremental-compilation-runtime.md",
@@ -98,6 +99,7 @@ defmodule Beaver.MixProject do
         ],
         Utils: [
           Beaver.Inspect,
+          Beaver.Debug.Bisect,
           ~r"Beaver.Walker.*",
           ~r"Beaver.Deferred.*",
           ~r"Beaver.Pass.*",
@@ -131,7 +133,7 @@ defmodule Beaver.MixProject do
       licenses: ["Apache-2.0", "MIT"],
       links: %{"GitHub" => "https://github.com/beaver-lodge/beaver"},
       files: ~w{
-        lib .formatter.exs mix.exs README*
+        lib skills .formatter.exs mix.exs README*
         checksum.exs
         external_files.txt
         #{@external_files}
