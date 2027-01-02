@@ -119,7 +119,8 @@ defmodule Beaver.MLIR.CAPI.ManifestTest do
                "mlirMemoryEffectsOpInterfaceAttachFallbackModel",
                "mlirPatternDescriptorOpInterfaceAttachFallbackModel",
                "mlirTransformOpInterfaceAttachFallbackModel",
-               "mlirDynamicOpTraitCreate"
+               "mlirDynamicOpTraitCreate",
+               "mlirDynamicOpDefinitionSetGetCanonicalizationPatternsFn"
              ])
 
     assert pending_entries == []
@@ -184,7 +185,8 @@ defmodule Beaver.MLIR.CAPI.ManifestTest do
 
     for suffix <- ~w(type_converter_add_conversion conversion_pattern_add conversion_target_add_dynamic_op
                      conditionally_speculatable_attach_fallback_model memory_effects_attach_fallback_model
-                     pattern_descriptor_op_interface_attach_fallback_model transform_op_interface_attach_fallback_model) do
+                     pattern_descriptor_op_interface_attach_fallback_model transform_op_interface_attach_fallback_model
+                     dynamic_trait_attach dynamic_op_set_canonicalization_patterns) do
       assert MapSet.member?(data.emitted_names, "beaver_raw_" <> suffix)
     end
 

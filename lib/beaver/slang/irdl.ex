@@ -200,6 +200,7 @@ defmodule Beaver.Slang.IRDL do
       if MLIR.LogicalResult.success?(result) do
         Beaver.MLIR.Trait.attach_all(ctx, dialect_name, mod.__slang_traits__())
         Beaver.MLIR.ExternalInterface.attach_all(ctx, dialect_name, mod.__slang_interfaces__())
+        Beaver.MLIR.Canonicalization.attach_all(ctx, dialect_name, mod.__slang_canonicalizers__())
       end
 
       result

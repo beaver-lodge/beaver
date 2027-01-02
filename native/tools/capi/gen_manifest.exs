@@ -71,6 +71,9 @@ defmodule Beaver.CAPI.ManifestGenerator do
                           [
                             {"mlirDynamicOpTraitCreate", "dynamic_trait_attach",
                              ~w(context operation_name type_id verify_callback verify_regions_callback timeout_ms)a},
+                            {"mlirDynamicOpDefinitionSetGetCanonicalizationPatternsFn",
+                             "dynamic_op_set_canonicalization_patterns",
+                             ~w(context operation_name callback timeout_ms)a},
                             {"mlirTypeConverterAddConversion", "type_converter_add_conversion",
                              ~w(registration callback timeout_ms)a},
                             {"mlirTypeConverterAdd1ToNConversion", "type_converter_add_1_to_n_conversion",

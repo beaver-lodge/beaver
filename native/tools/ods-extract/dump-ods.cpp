@@ -121,7 +121,7 @@ LogicalResult parseTdInclude(StringRef filename, llvm::SourceMgr &parserSrcMgr,
       }, &filename);
   // Parse the tablegen file.
   llvm::RecordKeeper tdRecords;
-  if (llvm::TableGenParseFile(tdSrcMgr, tdRecords)) return failure();
+  if (llvm::TableGenParseFile(tdSrcMgr, tdRecords, /*TrackReferenceLocs=*/false)) return failure();
   // Process the parsed records.
   processTdIncludeRecords(tdRecords);
   return success();

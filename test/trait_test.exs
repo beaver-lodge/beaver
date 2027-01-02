@@ -29,7 +29,9 @@ defmodule TraitTest do
   end
 
   test "validates built-in trait declarations" do
+    assert :recursive_memory_effects in MLIR.Trait.builtins()
     assert MLIR.Trait.normalize!([:terminator, :terminator]) == [:terminator]
+    assert MLIR.Trait.normalize!([:recursive_memory_effects]) == [:recursive_memory_effects]
 
     assert_raise ArgumentError, ~r/conflicting Slang traits/, fn ->
       MLIR.Trait.normalize!([:terminator, :no_terminator])

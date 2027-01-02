@@ -66,9 +66,15 @@ defmodule Beaver.Slang.Layers do
       end)
 
     iface_summary = Enum.map(mod.__slang_interfaces__(), fn {op, kw} -> {op, Keyword.keys(kw)} end)
+    canon_summary = Enum.map(mod.__slang_canonicalizers__(), &elem(&1, 0))
+
+    summary =
+      if canon_summary == [],
+        do: {trait_summary, iface_summary},
+        else: {trait_summary, iface_summary, canon_summary}
 
     hash =
-      :crypto.hash(:sha256, [ir_text, :erlang.term_to_binary({trait_summary, iface_summary})])
+      :crypto.hash(:sha256, [ir_text, :erlang.term_to_binary(summary)])
       |> Base.encode16(case: :lower)
 
     "sha256:" <> hash

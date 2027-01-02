@@ -7,24 +7,24 @@
   "llvm": {
     "repo": "llvm/eudsl",
     "tag": "llvm",
-    "source_ref": "378916e7f7c77cce03180b3c9e4d01de3c55c0f9",
-    "build_run": 42322920840,
+    "source_ref": "acfebd048c65574ddd02af4afed3e0c5392ded19",
+    "build_run": 53090810559,
     "artifacts": {
       "macos_arm64": {
-        "id": 13559250146,
-        "sha256": "c9511931ec934433e593ebfbf72c43d3eb75c9ccbf60f8f8df6e7ebd529f5eeb"
+        "id": 18384397069,
+        "sha256": "c964764dc6ab026d791c1e5c40c73208d2835b6caab5cea74a49c7512446d4ea"
       },
       "manylinux_x86_64": {
-        "id": 13559624431,
-        "sha256": "60c1985aedc178f84cb908322605994d575bdac9e0204db2b638253cd397d6a8"
+        "id": 18384136603,
+        "sha256": "044c38ccdc75546e01c1fc523be5f6462fc6afd47101f6fa4b6c53cd9db6c817"
       },
       "manylinux_aarch64": {
-        "id": 13556627771,
-        "sha256": "f13bbfc4ef1fc8824e2455663c2cc0bdf4b6a97ec7dc03365385b6268884f2fa"
+        "id": 18383448620,
+        "sha256": "ea5d93ac91565c992d0ad0dc2f487725af937e7849934a7e98f1f14bae239163"
       },
       "windows_amd64": {
-        "id": 13557980435,
-        "sha256": "53e86f9a846bfce12da34f4519ff2e4d49d7a40416a9870912a9bc18e54a0728"
+        "id": 18384441595,
+        "sha256": "52b48ebc903b8e9963f9c2186146f48c6d0cbf5417a6376826afee0b9dce627e"
       }
     }
   }

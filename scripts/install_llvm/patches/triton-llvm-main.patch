@@ -24,3 +24,15 @@ index febfe06c2..fa849b4d2 100644
  #include "mlir/Conversion/ArithToLLVM/ArithToLLVM.h"
  #include "mlir/Conversion/ControlFlowToLLVM/ControlFlowToLLVM.h"
  #include "mlir/Conversion/GPUToNVVM/GPUToNVVMPass.h"
+diff --git a/lib/Target/LLVMIR/LLVMIRNVPTXTargetInfo.cpp b/lib/Target/LLVMIR/LLVMIRNVPTXTargetInfo.cpp
+--- a/lib/Target/LLVMIR/LLVMIRNVPTXTargetInfo.cpp
++++ b/lib/Target/LLVMIR/LLVMIRNVPTXTargetInfo.cpp
+@@ -46,7 +46,7 @@ public:
+   InstructionCost
+   getVectorInstrCost(unsigned opcode, Type *type, TTI::TargetCostKind costKind,
+                      unsigned index, Value *scalar,
+-                     ArrayRef<std::tuple<Value *, User *, int>> scalarUsers,
++                     ArrayRef<std::tuple<Value *, User *, unsigned>> scalarUsers,
+                      TTI::VectorInstrContext context =
+                          TTI::VectorInstrContext::None) const override {
+     if (isFreeExtract(opcode, type, index))
