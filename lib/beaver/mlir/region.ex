@@ -39,6 +39,13 @@ defmodule Beaver.MLIR.Region do
     region
   end
 
+  @doc "Returns the operation containing `region`, or `nil` if the region is detached."
+  @spec parent_op(t()) :: MLIR.Operation.t() | nil
+  def parent_op(%__MODULE__{} = region) do
+    op = CAPI.mlirRegionGetParentOperation(region)
+    if MLIR.null?(op), do: nil, else: op
+  end
+
   @doc "Returns the first block in `region`, or `nil` if the region is empty."
   @spec first_block(t()) :: MLIR.Block.t() | nil
   def first_block(%__MODULE__{} = region) do

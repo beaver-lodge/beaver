@@ -8,7 +8,7 @@ defmodule Beaver.MLIR.CAPI.Kinds do
     SparseTensorLevelType DialectRegistry DiagnosticHandlerID DiagnosticHandler DiagnosticSeverity
     ExternalPassCallbacks OpPassManager AsmState OperationWalkCallback WalkOrder BytecodeWriterConfig OpPrintingFlags
     LLVMRawFdOStream LLVMThreadPool TypeIDAllocator DynamicOpTrait DynamicOpTraitCallbacks DynamicTypeDefinition
-    DynamicAttrDefinition MemoryEffectInstancesList TransformResults TransformRewriter TransformState
+    DynamicAttrDefinition DynamicOpDefinition MemoryEffectInstancesList TransformResults TransformRewriter TransformState
     TransformOpInterfaceCallbacks PatternDescriptorOpInterfaceCallbacks TransformOptions
     ConditionallySpeculatableOpInterfaceCallbacks MemoryEffect MemoryEffectInstance OpOperandReplaceFilterCallback
     RewriterBaseInsertPoint SideEffectResource TypeConverter1ToNConversionCallback

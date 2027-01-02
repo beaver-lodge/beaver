@@ -18,6 +18,7 @@ defmodule Beaver.Slang do
   @callback __slang_dialect__(ctx :: Beaver.MLIR.Context.t()) :: Beaver.MLIR.Module.t()
   @callback __slang_traits__() :: [{String.t(), [Beaver.MLIR.Trait.declaration()]}]
   @callback __slang_interfaces__() :: [{String.t(), keyword()}]
+  @callback __slang_canonicalizers__() :: [{String.t(), Beaver.MLIR.Canonicalization.declaration()}]
   @callback __slang_dialect_name__() :: String.t()
   @callback __slang_schema_digest__() :: String.t()
 
@@ -30,7 +31,7 @@ defmodule Beaver.Slang do
       @before_compile Beaver.Slang
       import Beaver.Slang, only: :macros
       @__slang_dialect_name__ unquote(name)
-      for kind <- ~w(operation creator type trait interface op_meta) do
+      for kind <- ~w(operation creator type trait interface canonicalizer op_meta) do
         Module.register_attribute(__MODULE__, String.to_atom("__slang__#{kind}__"), accumulate: true)
       end
     end
@@ -54,6 +55,8 @@ defmodule Beaver.Slang do
       @doc false
       def __slang_interfaces__, do: Enum.reverse(@__slang__interface__)
       @doc false
+      def __slang_canonicalizers__, do: Enum.reverse(@__slang__canonicalizer__)
+      @doc false
       def __slang_dialect_name__, do: @__slang_dialect_name__
       unquote(introspection)
       use Beaver.MLIR.Dialect, dialect: unquote(dialect), ops: unquote(ops)
@@ -71,14 +74,14 @@ defmodule Beaver.Slang do
     block =
       Keyword.validate!(
         block || [],
-        ~w(do results result_names operand_names attributes regions traits interfaces layer metadata)a
+        ~w(do results result_names operand_names attributes regions traits interfaces canonicalize layer metadata)a
       )
 
     if Keyword.has_key?(block, :do) and Keyword.has_key?(block, :results),
       do: raise(ArgumentError, "defop accepts either a do block or :results, not both")
 
     results = Keyword.get(block, :results, block[:do])
-    options = Keyword.take(block, ~w(result_names attributes regions traits interfaces layer metadata)a)
+    options = Keyword.take(block, ~w(result_names attributes regions traits interfaces canonicalize layer metadata)a)
 
     DSL.gen_creator(
       :operation,
@@ -221,4 +224,6 @@ defmodule Beaver.Slang do
   defdelegate constraint_location(opts, ctx), to: IRDL
   @doc false
   defdelegate __normalize_op_metadata__!(meta), to: DSL
+  @doc false
+  defdelegate __normalize_canonicalizer__!(spec), to: MLIR.Canonicalization, as: :normalize!
 end

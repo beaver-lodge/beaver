@@ -112,6 +112,7 @@ the requested built-in dynamic traits:
 - `:terminator`
 - `:isolated_from_above`
 - `:no_terminator`
+- `:recursive_memory_effects`
 
 Custom dynamic traits attach Elixir verification callbacks under a stable
 identity. The same identity shares one MLIR TypeID across every operation in a
@@ -234,6 +235,48 @@ Callback exceptions are emitted as MLIR diagnostics at the operation location
 and logged on the BEAM side. The native fallback is conservative: failed
 memory-effect callbacks add an unknown write, failed speculation callbacks are
 not speculatable, and failed transform callbacks return a definite failure.
+
+### Canonicalization hooks
+
+The `canonicalize:` option attaches canonicalization patterns to a dynamic
+operation so MLIR's standard `canonicalize` pass collects and applies them
+automatically:
+
+```elixir
+defmodule FoldSlang do
+  use Beaver.Slang, name: "fold_slang"
+  alias Beaver.MLIR.{CAPI, PatternRewriter, RewriterBase}
+
+  def elim_identity(_pattern, op, rewriter, state) do
+    input = CAPI.mlirOperationGetOperand(op, 0)
+    base = PatternRewriter.as_base(rewriter)
+    RewriterBase.replace_op(base, op, [input])
+    {:ok, state}
+  end
+
+  defop identity(x = any()),
+    results: [any()],
+    canonicalize: &__MODULE__.elim_identity/4
+end
+```
+
+`canonicalize:` accepts:
+
+- an arity-4 rewrite function (`match_and_rewrite/4`) or pattern module, rooted
+  at the declared operation;
+- a populate callback of arity 1 (`fn patterns -> ... end`) or arity 2
+  (`fn patterns, ctx -> ... end`) that adds patterns to the borrowed
+  `Beaver.MLIR.RewritePatternSet`;
+- a `Beaver.Pattern.Native.Program`, `Beaver.Pattern.Native.Descriptor`, or
+  `{:pdl, ...}` entry; or
+- a non-empty list combining any of the above (including `{root, pattern}`
+  entries).
+
+Hooks can also be replaced or removed on a loaded context with
+`Beaver.MLIR.Canonicalization.attach/4` and
+`Beaver.MLIR.Canonicalization.clear/2`. Replacing or clearing a hook, or
+destroying the context, releases the native state and stops its attachment
+process.
 
 Dynamic dialect and trait registration is local to an `MLIR.Context`; it is not
 stored in IRDL or operation bytecode. Call `Beaver.Slang.load/2` once for every

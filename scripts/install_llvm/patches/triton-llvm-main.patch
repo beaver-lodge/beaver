@@ -24,3 +24,84 @@ index febfe06c2..fa849b4d2 100644
  #include "mlir/Conversion/ArithToLLVM/ArithToLLVM.h"
  #include "mlir/Conversion/ControlFlowToLLVM/ControlFlowToLLVM.h"
  #include "mlir/Conversion/GPUToNVVM/GPUToNVVMPass.h"
+diff --git a/lib/Target/LLVMIR/LLVMIRNVPTXTargetInfo.cpp b/lib/Target/LLVMIR/LLVMIRNVPTXTargetInfo.cpp
+--- a/lib/Target/LLVMIR/LLVMIRNVPTXTargetInfo.cpp
++++ b/lib/Target/LLVMIR/LLVMIRNVPTXTargetInfo.cpp
+@@ -46,7 +46,7 @@ public:
+   InstructionCost
+   getVectorInstrCost(unsigned opcode, Type *type, TTI::TargetCostKind costKind,
+                      unsigned index, Value *scalar,
+-                     ArrayRef<std::tuple<Value *, User *, int>> scalarUsers,
++                     ArrayRef<std::tuple<Value *, User *, unsigned>> scalarUsers,
+                      TTI::VectorInstrContext context =
+                          TTI::VectorInstrContext::None) const override {
+     if (isFreeExtract(opcode, type, index))
+diff --git a/third_party/nvidia/lib/TritonNVIDIAGPUToLLVM/DotOpToLLVM/MMAv2.cpp b/third_party/nvidia/lib/TritonNVIDIAGPUToLLVM/DotOpToLLVM/MMAv2.cpp
+--- a/third_party/nvidia/lib/TritonNVIDIAGPUToLLVM/DotOpToLLVM/MMAv2.cpp
++++ b/third_party/nvidia/lib/TritonNVIDIAGPUToLLVM/DotOpToLLVM/MMAv2.cpp
+@@ -546,7 +546,7 @@
+                                    intOverflow, ptxTypes, std::nullopt);
+     auto intrinsic = NVVM::MmaOp::getIntrinsicID(
+         shape[0], shape[1], shape[2], mma.getB1Op(),
+-        mma.getIntOverflowBehavior(), mma.getLayoutA(), mma.getLayoutB(),
++        mma.getIntOverflowBehavior(), std::nullopt, mma.getLayoutA(), mma.getLayoutB(),
+         *mma.getMultiplicandAPtxType(), *mma.getMultiplicandBPtxType(),
+         mma.accumPtxType(), mma.resultPtxType());
+     declareConvergentMma(mma, intrinsic, rewriter);
+diff --git a/third_party/nvidia/lib/TritonNVIDIAGPUToLLVM/ElementwiseOpToLLVM.cpp b/third_party/nvidia/lib/TritonNVIDIAGPUToLLVM/ElementwiseOpToLLVM.cpp
+--- a/third_party/nvidia/lib/TritonNVIDIAGPUToLLVM/ElementwiseOpToLLVM.cpp
++++ b/third_party/nvidia/lib/TritonNVIDIAGPUToLLVM/ElementwiseOpToLLVM.cpp
+@@ -186,17 +186,20 @@
+       }
+       // The first scalar operand fills the high half of the packed result.
+       result = NVVM::ConvertF32x2ToF8x2Op::create(
+-          rewriter, loc, vec_ty(i8_ty, 2), hi, lo, NVVM::FPRoundingMode::RN,
+-          NVVM::SaturationMode::SATFINITE, false, dstTy);
++          rewriter, loc, vec_ty(i8_ty, 2), hi, lo, Value(),
++          NVVM::FPRoundingMode::RN, NVVM::SaturationMode::SATFINITE, false,
++          dstTy);
+     } else {
+       Value packed = packLLVector(loc, values, rewriter);
+       if (srcTy.isF16()) {
+         result = NVVM::ConvertF16x2ToF8x2Op::create(
+-            rewriter, loc, vec_ty(i8_ty, 2), packed, false, dstTy);
++            rewriter, loc, vec_ty(i8_ty, 2), packed, Value(),
++            NVVM::SaturationMode::SATFINITE, false, dstTy);
+       } else if (srcTy.isBF16()) {
+         result = NVVM::ConvertBF16x2ToF8x2Op::create(
+-            rewriter, loc, vec_ty(i8_ty, 2), packed, NVVM::FPRoundingMode::RN,
+-            NVVM::SaturationMode::SATFINITE, false, dstTy);
++            rewriter, loc, vec_ty(i8_ty, 2), packed, Value(),
++            NVVM::FPRoundingMode::RN, NVVM::SaturationMode::SATFINITE, false,
++            dstTy);
+       } else {
+         result = NVVM::ConvertF8x2ToF16x2Op::create(
+             rewriter, loc, vec_ty(f16_ty, 2), packed, srcTy, false);
+diff --git a/third_party/nvidia/lib/TritonNVIDIAGPUToLLVM/TMAToLLVM.cpp b/third_party/nvidia/lib/TritonNVIDIAGPUToLLVM/TMAToLLVM.cpp
+--- a/third_party/nvidia/lib/TritonNVIDIAGPUToLLVM/TMAToLLVM.cpp
++++ b/third_party/nvidia/lib/TritonNVIDIAGPUToLLVM/TMAToLLVM.cpp
+@@ -54,20 +54,22 @@
+     newVal = b.ptrtoint(IntegerType::get(ctx, 64), newVal);
+   NVVM::TensormapReplaceOp::create(
+       rewriter, loc, NVVM::TensormapFieldAttr::get(ctx, field), descPtr, newVal,
+-      ord ? rewriter.getI32IntegerAttr(*ord) : IntegerAttr(), Attribute());
++      ord ? rewriter.getI32IntegerAttr(*ord) : IntegerAttr(), Attribute(),
++      NVVM::TensormapAllocClassAttr());
+ }
+ 
+ template <typename Attr>
+ void tensormap_replace_attr(Location loc, MLIRContext *ctx,
+                             ConversionPatternRewriter &rewriter,
+                             NVVM::TensormapField field, Value descPtr,
+                             Attr newVal) {
+   // The descriptor is zero-initialized before its fields are populated.
+   if (static_cast<int32_t>(newVal.getValue()) == 0)
+     return;
+   NVVM::TensormapReplaceOp::create(rewriter, loc,
+                                    NVVM::TensormapFieldAttr::get(ctx, field),
+-                                   descPtr, Value(), IntegerAttr(), newVal);
++                                   descPtr, Value(), IntegerAttr(), newVal,
++                                   NVVM::TensormapAllocClassAttr());
+ }
+ 
+ struct TensormapFenceproxyAcquireOpConversion

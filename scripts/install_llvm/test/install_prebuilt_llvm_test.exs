@@ -19,7 +19,7 @@ defmodule Beaver.InstallPrebuiltLlvmTest do
     assert metadata["schema_version"] == 3
     assert metadata["kinda"]["ref"] == kinda_ref
 
-    assert metadata["llvm"]["source_ref"] == "378916e7f7c77cce03180b3c9e4d01de3c55c0f9"
+    assert metadata["llvm"]["source_ref"] == "acfebd048c65574ddd02af4afed3e0c5392ded19"
     assert map_size(metadata["llvm"]["artifacts"]) == 4
   end
 
@@ -40,7 +40,7 @@ defmodule Beaver.InstallPrebuiltLlvmTest do
         ])
       end)
 
-    assert output =~ "mlir_manylinux_x86_64_378916e7f7c77cce03180b3c9e4d01de3c55c0f9.zip"
+    assert output =~ "mlir_manylinux_x86_64_acfebd048c65574ddd02af4afed3e0c5392ded19.zip"
   end
 
   @tag :tmp_dir
@@ -76,7 +76,7 @@ defmodule Beaver.InstallPrebuiltLlvmTest do
 
   @tag :tmp_dir
   test "artifact installation checks content, source identity and archive paths", %{tmp_dir: tmp} do
-    ref = "378916e7f7c77cce03180b3c9e4d01de3c55c0f9"
+    ref = "acfebd048c65574ddd02af4afed3e0c5392ded19"
     zip = Path.join(tmp, "artifact.zip")
 
     marker =

@@ -151,6 +151,7 @@ defmodule Beaver.MLIR do
           | SymbolTable.t()
           | Dialect.t()
           | ExecutionEngine.t()
+          | MLIR.DynamicOpDefinition.t()
   @doc """
   Check if an MLIR entity is null.
 
@@ -172,7 +173,8 @@ defmodule Beaver.MLIR do
         {MLIR.Context, :context},
         {Dialect, :dialect},
         {MLIR.DialectRegistry, :dialect_registry},
-        {ExecutionEngine, :execution_engine}
+        {ExecutionEngine, :execution_engine},
+        {MLIR.DynamicOpDefinition, :dynamic_op_definition}
       ] do
     def null?(%unquote(mod){ref: ref}), do: CAPI.beaver_raw_entity_is_null(unquote(kind), ref)
   end

@@ -12,6 +12,7 @@ const MemoryEffectsDispatcher = kinda.callback_runtime.Dispatcher(.{"get_effects
 const TransformDispatcher = kinda.callback_runtime.Dispatcher(.{ "apply", "allows_repeated_handle_operands" });
 const PatternDescriptorDispatcher = kinda.callback_runtime.Dispatcher(.{ "populate_patterns", "populate_patterns_with_state" });
 const DynamicTraitDispatcher = kinda.callback_runtime.Dispatcher(.{ "verify", "verify_regions" });
+const CanonicalizationDispatcher = kinda.callback_runtime.Dispatcher(.{"get_canonicalization_patterns"});
 fn Attachment(comptime State: type) type {
     return kinda.callback_adapter.AttachmentResource(State, "external_interface_released");
 }
@@ -111,6 +112,34 @@ const DynamicTraitState = struct {
         return self.invokeVerifier("verify_regions", operation);
     }
 };
+const CanonicalizationState = struct {
+    pub const resource_name = "Beaver.MLIR.DynamicOp.CanonicalizationState";
+    dispatcher: *CanonicalizationDispatcher,
+    model_released: std.atomic.Value(bool) = .init(false),
+    fn getCanonicalizationPatterns(
+        patterns: mlir_capi.RewritePatternSet.T,
+        context: mlir_capi.Context.T,
+        user_data: ?*anyopaque,
+    ) callconv(.c) void {
+        const self: *@This() = @ptrCast(@alignCast(user_data orelse return));
+        const response = callback_args.invoke(
+            self.dispatcher,
+            "get_canonicalization_patterns",
+            .{ mlir_capi.RewritePatternSet, mlir_capi.Context },
+            .{ patterns, context },
+        ) catch {
+            callbackFailure(context);
+            return;
+        };
+        if (response.status != .replied) callbackFailure(context);
+    }
+    fn callbackFailure(context: mlir_capi.Context.T) void {
+        c.mlirEmitError(
+            c.mlirLocationUnknownGet(context),
+            "dynamic op canonicalization callback timed out or its owner is unavailable",
+        );
+    }
+};
 // Every fallback transfers the allocation reference to MLIR and returns a
 // separate BEAM reference. Only the state-aware descriptor hook is nullable.
 fn Fallback(comptime State: type, comptime callbacks: anytype, comptime Attach: anytype, comptime methods: anytype) type {
@@ -137,10 +166,12 @@ fn Fallback(comptime State: type, comptime callbacks: anytype, comptime Attach: 
 fn attachDynamicTrait(environment: beam.env, _: c_int, args: [*c]const beam.term) !beam.term {
     const A = Attachment(DynamicTraitState);
     const context = try mlir_capi.Context.resource.fetch(environment, args[0]);
-    c.beaverExecutionMarkCallbacks(context);
     const operation_name = try string_ref.get_binary_as_string_ref(environment, args[1]);
+    const op_def = c.mlirDynamicOpDefinitionLookup(operation_name, context);
+    if (op_def.ptr == null) return error.DynamicOpNotFound;
     const type_id = try mlir_capi.TypeID.resource.fetch(environment, args[2]);
     const state = A.allocate(.{ "verify", "verify_regions" }, 0, environment, args[3..5], callback_args.fixedOptions(DynamicTraitDispatcher, try beam.get_u64(environment, args[5]))) catch return error.FailedToAllocateExternalInterfaceState;
+    c.beaverExecutionMarkCallbacks(context);
     // Add the BEAM-term reference before handing the allocation reference to
     // MLIR. A failed insertion destroys the trait synchronously; the term then
     // keeps the state alive until this NIF returns and its environment clears.
@@ -155,11 +186,38 @@ fn attachDynamicTrait(environment: beam.env, _: c_int, args: [*c]const beam.term
         },
         state,
     );
-    if (!c.mlirDynamicOpTraitAttach(trait, operation_name, context))
+    if (!c.mlirDynamicOpDefinitionAddTrait(op_def, trait))
         return error.DynamicTraitAlreadyAttached;
     return result;
 }
-const States = .{ SpeculatabilityState, MemoryEffectsState, TransformState, PatternDescriptorState, DynamicTraitState };
+fn setDynamicOpCanonicalizationPatterns(environment: beam.env, _: c_int, args: [*c]const beam.term) !beam.term {
+    const A = Attachment(CanonicalizationState);
+    const context = try mlir_capi.Context.resource.fetch(environment, args[0]);
+    const operation_name = try string_ref.get_binary_as_string_ref(environment, args[1]);
+    const op_def = c.mlirDynamicOpDefinitionLookup(operation_name, context);
+    if (op_def.ptr == null) return error.DynamicOpNotFound;
+    if (beam.is_nil2(environment, args[2])) {
+        c.mlirDynamicOpDefinitionSetGetCanonicalizationPatternsFn(op_def, null, null, null);
+        return beam.make_ok(environment);
+    }
+    const state = A.allocate(
+        .{"get_canonicalization_patterns"},
+        1,
+        environment,
+        args[2..3],
+        callback_args.fixedOptions(CanonicalizationDispatcher, try beam.get_u64(environment, args[3])),
+    ) catch return error.FailedToAllocateExternalInterfaceState;
+    c.beaverExecutionMarkCallbacks(context);
+    const result = A.makeTerm(environment, state);
+    c.mlirDynamicOpDefinitionSetGetCanonicalizationPatternsFn(
+        op_def,
+        CanonicalizationState.getCanonicalizationPatterns,
+        A.destruct,
+        state,
+    );
+    return result;
+}
+const States = .{ SpeculatabilityState, MemoryEffectsState, TransformState, PatternDescriptorState, DynamicTraitState, CanonicalizationState };
 fn releaseExternalInterface(environment: beam.env, _: c_int, args: [*c]const beam.term) !beam.term {
     inline for (States) |State| {
         if (Attachment(State).tryReleaseTerm(environment, args[0])) return beam.make_ok(environment);
@@ -251,6 +309,7 @@ pub const nifs = .{
     prelude.beaverRawNIF(@This(), "transform_op_interface_attach_fallback_model", 5),
     prelude.beaverRawNIF(@This(), "pattern_descriptor_op_interface_attach_fallback_model", 5),
     prelude.beaverRawNIF(@This(), "dynamic_trait_attach", 6),
+    prelude.beaverRawNIF(@This(), "dynamic_op_set_canonicalization_patterns", 4),
     prelude.beaverRawNIF(@This(), "transform_state_payload_ops", 2),
     prelude.beaverRawNIF(@This(), "transform_state_payload_values", 2),
     prelude.beaverRawNIF(@This(), "transform_state_params", 2),
@@ -278,6 +337,7 @@ pub const pattern_descriptor_op_interface_attach_fallback_model = Fallback(Patte
     .populatePatternsWithState = PatternDescriptorState.populatePatternsWithState,
 }).attach;
 pub const dynamic_trait_attach = attachDynamicTrait;
+pub const dynamic_op_set_canonicalization_patterns = setDynamicOpCanonicalizationPatterns;
 pub const transform_state_payload_ops = transformStatePayloadOps;
 pub const transform_state_payload_values = transformStatePayloadValues;
 pub const transform_state_params = transformStateParams;

@@ -41,6 +41,7 @@ var atom_k_context: beam.term = 0;
 var atom_k_dialect: beam.term = 0;
 var atom_k_dialect_registry: beam.term = 0;
 var atom_k_execution_engine: beam.term = 0;
+var atom_k_dynamic_op_definition: beam.term = 0;
 var atom_k_identifier: beam.term = 0;
 
 pub fn init(env: beam.env) void {
@@ -76,6 +77,7 @@ pub fn init(env: beam.env) void {
     atom_k_dialect = beam.make_atom(env, "dialect");
     atom_k_dialect_registry = beam.make_atom(env, "dialect_registry");
     atom_k_execution_engine = beam.make_atom(env, "execution_engine");
+    atom_k_dynamic_op_definition = beam.make_atom(env, "dynamic_op_definition");
     atom_k_identifier = beam.make_atom(env, "identifier");
 }
 
@@ -588,6 +590,7 @@ pub fn entity_is_null(env: beam.env, _: c_int, args: [*c]const beam.term) !beam.
     if (e.enif_is_identical(kind, atom_k_dialect) != 0) return makeBool((try m.Dialect.resource.fetch(env, ref)).ptr == null);
     if (e.enif_is_identical(kind, atom_k_dialect_registry) != 0) return makeBool((try m.DialectRegistry.resource.fetch(env, ref)).ptr == null);
     if (e.enif_is_identical(kind, atom_k_execution_engine) != 0) return makeBool((try m.ExecutionEngine.resource.fetch(env, ref)).ptr == null);
+    if (e.enif_is_identical(kind, atom_k_dynamic_op_definition) != 0) return makeBool((try m.DynamicOpDefinition.resource.fetch(env, ref)).ptr == null);
     return atom_false;
 }
 

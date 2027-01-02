@@ -60,7 +60,7 @@ defmodule Beaver.Slang.DSL do
 
     creator_opts =
       opts
-      |> Keyword.drop(~w(argument_names result_names attributes regions traits interfaces layer metadata)a)
+      |> Keyword.drop(~w(argument_names result_names attributes regions traits interfaces canonicalize layer metadata)a)
       |> Keyword.merge(
         argument_names: argument_names,
         result_names: result_names,
@@ -416,7 +416,19 @@ defmodule Beaver.Slang.DSL do
         quote(do: Module.put_attribute(__MODULE__, unquote(key), {unquote(name), unquote(values)}))
       end
 
-    meta ++ extras
+    canonicalizer =
+      if op == :operation and not is_nil(opts[:canonicalize]) do
+        [
+          quote do
+            @__slang__canonicalizer__ {unquote(name),
+                                       Beaver.Slang.__normalize_canonicalizer__!(unquote(opts[:canonicalize]))}
+          end
+        ]
+      else
+        []
+      end
+
+    meta ++ extras ++ canonicalizer
   end
 
   defp split_table_named_items(items, explicit_names) do

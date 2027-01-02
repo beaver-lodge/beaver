@@ -136,6 +136,7 @@ pub const DynamicOpTrait = MLIRKind("DynamicOpTrait");
 pub const DynamicOpTraitCallbacks = MLIRKind("DynamicOpTraitCallbacks");
 pub const DynamicTypeDefinition = MLIRKind("DynamicTypeDefinition");
 pub const DynamicAttrDefinition = MLIRKind("DynamicAttrDefinition");
+pub const DynamicOpDefinition = MLIRKind("DynamicOpDefinition");
 pub const MemoryEffectInstancesList = MLIRKind2("MlirBeaverMemoryEffectInstancesList", "MemoryEffectInstancesList");
 pub const TransformResults = MLIRKind("TransformResults");
 pub const TransformRewriter = MLIRKind("TransformRewriter");

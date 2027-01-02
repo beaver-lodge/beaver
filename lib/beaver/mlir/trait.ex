@@ -65,12 +65,14 @@ defmodule Beaver.MLIR.Trait do
     terminator: {:mlirDynamicOpTraitIsTerminatorCreate, :mlirDynamicOpTraitIsTerminatorGetTypeID},
     isolated_from_above:
       {:mlirDynamicOpTraitIsIsolatedFromAboveCreate, :mlirDynamicOpTraitIsIsolatedFromAboveGetTypeID},
-    no_terminator: {:mlirDynamicOpTraitNoTerminatorCreate, :mlirDynamicOpTraitNoTerminatorGetTypeID}
+    no_terminator: {:mlirDynamicOpTraitNoTerminatorCreate, :mlirDynamicOpTraitNoTerminatorGetTypeID},
+    recursive_memory_effects:
+      {:mlirDynamicOpTraitRecursiveMemoryEffectsCreate, :mlirDynamicOpTraitRecursiveMemoryEffectsGetTypeID}
   }
   @definition_registry __MODULE__.DefinitionRegistry
   @context_registry __MODULE__.ContextRegistry
   @custom_callback_keys [:verify, :verify_regions]
-  @type builtin :: :terminator | :isolated_from_above | :no_terminator
+  @type builtin :: :terminator | :isolated_from_above | :no_terminator | :recursive_memory_effects
   @type identity :: module() | atom()
   @type custom :: {identity(), keyword()}
   @type declaration :: builtin() | custom()
@@ -114,9 +116,14 @@ defmodule Beaver.MLIR.Trait do
       :ok
     else
       {create, _type_id} = definition!(trait)
+      op_def = CAPI.mlirDynamicOpDefinitionLookup(op_name, ctx)
+
+      if MLIR.null?(op_def),
+        do: raise(ArgumentError, "failed to attach #{inspect(trait)}: #{op_name} is not a registered dynamic operation")
+
       dynamic_trait = apply(CAPI, create, [])
-      attached? = CAPI.mlirDynamicOpTraitAttach(dynamic_trait, op_name, ctx) |> Native.to_term()
-      # mlirDynamicOpTraitAttach consumes the trait on both success and
+      attached? = CAPI.mlirDynamicOpDefinitionAddTrait(op_def, dynamic_trait) |> Native.to_term()
+      # mlirDynamicOpDefinitionAddTrait consumes the trait on both success and
       # failure. A false result can be an idempotent concurrent attachment, so
       # inspect the registered operation again without destroying the pointer.
       if attached? or has?(ctx, op_name, trait),
@@ -133,6 +140,11 @@ defmodule Beaver.MLIR.Trait do
   def attach_custom(ctx, op_name, identity, callbacks, opts \\ []) do
     callbacks = normalize_callbacks!(callbacks)
     timeout_ms = Beaver.Execution.callback_timeout!(opts)
+
+    if MLIR.null?(CAPI.mlirDynamicOpDefinitionLookup(op_name, ctx)),
+      do:
+        raise(ArgumentError, "failed to attach #{inspect(identity)}: #{op_name} is not a registered dynamic operation")
+
     type_id = type_id(ctx, identity)
 
     if has_type_id?(ctx, op_name, type_id) do
