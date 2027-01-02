@@ -96,6 +96,7 @@ defmodule Beaver.MixProject do
           Beaver.SSA
         ],
         Utils: [
+          Beaver.Inspect,
           ~r"Beaver.Walker.*",
           ~r"Beaver.Deferred.*",
           ~r"Beaver.Pass.*",

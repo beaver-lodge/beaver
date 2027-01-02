@@ -359,10 +359,46 @@ defmodule Beaver.MLIR do
         op
 
       :null ->
-        raise "MLIR operation verification failed because the operation is null. Maybe it is parsed from an ill-formed text format? Please have a look at the diagnostic output above by MLIR C++"
+        raise Beaver.MLIR.VerificationError, reason: :null
 
       {:error, diagnostics} ->
-        raise Diagnostic.format(diagnostics, "MLIR operation verification failed")
+        entries = Diagnostic.to_entries(diagnostics)
+        offending_op = offending_operation_name(entries, op)
+
+        raise Beaver.MLIR.VerificationError,
+          operation: offending_op,
+          ods_hint: MLIR.ODS.Dump.format_hint(offending_op),
+          ir: generic_ir_excerpt(op, 40),
+          diagnostics: entries
+    end
+  end
+
+  defp offending_operation_name(entries, op) do
+    from_diag =
+      Enum.find_value(entries, fn %Diagnostic.Entry{message: msg} ->
+        case Regex.run(~r/'([a-zA-Z0-9_]+\.[a-zA-Z0-9_.]+)'\s+op\b/, msg) do
+          [_, name] -> name
+          _ -> nil
+        end
+      end)
+
+    from_diag || Operation.name(Operation.from_module(op))
+  end
+
+  defp generic_ir_excerpt(op, max_lines) do
+    case to_string(op, generic: true) do
+      text when is_binary(text) ->
+        lines = String.split(text, "\n")
+
+        if length(lines) > max_lines do
+          kept = lines |> Enum.take(max_lines) |> Enum.join("\n")
+          "#{kept}\n... (#{length(lines) - max_lines} more lines truncated)"
+        else
+          text
+        end
+
+      _ ->
+        nil
     end
   end
 

@@ -1,4 +1,4 @@
-alias Beaver.MLIR.{Location, Operation, StringRef, Type}
+alias Beaver.MLIR.{Attribute, Location, Operation, StringRef, Type}
 alias Beaver.{Changeset, Deferred, Native}
 
 defmodule Beaver.MLIR.Operation.State do
@@ -18,48 +18,67 @@ defmodule Beaver.MLIR.Operation.State do
   defp prepare(%Changeset{location: %kind{} = loc, context: %MLIR.Context{} = ctx} = changeset)
        when kind in [Deferred, Location], do: %Changeset{changeset | location: Deferred.resolve(loc, ctx)}
 
-  defp add_attributes(state, []), do: state
+  defp add_attributes(state, [], _op_name), do: state
 
-  defp add_attributes(%Operation.State{} = state, attr_kw)
+  defp add_attributes(%Operation.State{} = state, attr_kw, op_name)
        when is_list(attr_kw) do
     ctx = CAPI.beaverOperationStateGetContext(state)
 
     attr_list =
       for {k, v} <- attr_kw do
-        attr =
-          case v do
-            v when is_binary(v) -> CAPI.mlirAttributeParseGet(ctx, v)
-            %Type{} = type -> Beaver.MLIR.Attribute.type(type)
-            %Beaver.MLIR.Attribute{} -> v
-            _ -> raise "attribute not supported: #{inspect({k, v})}"
-          end
-
-        if MLIR.null?(attr), do: raise("attribute can't be null, #{inspect({k, v})}")
+        attr = resolve_attribute!(ctx, op_name, k, v)
         CAPI.mlirNamedAttributeGet(CAPI.mlirIdentifierGet(ctx, Atom.to_string(k)), attr)
       end
 
     add(state, attr_list, MLIR.NamedAttribute, :mlirOperationStateAddAttributes)
   end
 
-  defp add_results(%Operation.State{} = state, []), do: state
+  defp resolve_attribute!(ctx, _op_name, _k, v) when is_binary(v),
+    do: Attribute.get(v, ctx: ctx)
 
-  defp add_results(%Operation.State{} = state, :infer),
+  defp resolve_attribute!(_ctx, op_name, k, %Type{} = type) do
+    if MLIR.null?(type),
+      do: raise(ArgumentError, "null type passed for attribute #{inspect(k)} on #{op_name}")
+
+    Attribute.type(type)
+  end
+
+  defp resolve_attribute!(_ctx, op_name, k, %Attribute{} = attr) do
+    if MLIR.null?(attr),
+      do: raise(ArgumentError, "null attribute passed for #{inspect(k)} on #{op_name}")
+
+    attr
+  end
+
+  defp resolve_attribute!(_ctx, op_name, k, v),
+    do: raise(ArgumentError, "attribute not supported on #{op_name}: #{inspect({k, v})}")
+
+  defp add_results(%Operation.State{} = state, [], _op_name), do: state
+
+  defp add_results(%Operation.State{} = state, :infer, _op_name),
     do: state |> tap(&CAPI.mlirOperationStateEnableResultTypeInference(Native.ptr(&1)))
 
-  defp add_results(%Operation.State{} = state, types)
+  defp add_results(%Operation.State{} = state, types, op_name)
        when is_list(types) do
     context = CAPI.beaverOperationStateGetContext(state)
 
     types =
       types
       |> Enum.map(&Deferred.resolve(&1, context))
-      |> Enum.map(fn
-        t when is_binary(t) -> CAPI.mlirTypeParseGet(context, t)
-        %Type{} = t -> t
-      end)
+      |> Enum.map(&resolve_result_type!(context, op_name, &1))
 
     add(state, types, Type, :mlirOperationStateAddResults)
   end
+
+  defp resolve_result_type!(context, _op_name, t) when is_binary(t), do: Type.get(t, ctx: context)
+
+  defp resolve_result_type!(_context, op_name, %Type{} = t) do
+    if MLIR.null?(t), do: raise(ArgumentError, "null result type passed to #{op_name}")
+    t
+  end
+
+  defp resolve_result_type!(_context, op_name, other),
+    do: raise(ArgumentError, "invalid result type on #{op_name}: #{inspect(other)}")
 
   defp add_regions(%Operation.State{} = state, empty) when empty in [[], nil], do: state
 
@@ -87,10 +106,10 @@ defmodule Beaver.MLIR.Operation.State do
     CAPI.mlirIdentifierGet(ctx, StringRef.arg(changeset.name))
     |> CAPI.mlirIdentifierStr()
     |> CAPI.mlirOperationStateGet(changeset.location)
-    |> add_attributes(changeset.attributes)
+    |> add_attributes(changeset.attributes, changeset.name)
     |> add(changeset.operands, MLIR.Value, :mlirOperationStateAddOperands)
     |> add(changeset.successors, MLIR.Block, :mlirOperationStateAddSuccessors)
     |> add_regions(changeset.regions)
-    |> add_results(changeset.results)
+    |> add_results(changeset.results, changeset.name)
   end
 end

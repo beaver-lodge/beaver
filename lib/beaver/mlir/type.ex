@@ -11,11 +11,36 @@ defmodule Beaver.MLIR.Type do
   import CAPI
   use Kinda.ResourceKind, raw_module: CAPI.Raw, codec: Native
 
+  @doc """
+  Parses an MLIR type string, returning `{:ok, type}` or `{:error, diagnostics}`.
+
+  When `:ctx` is omitted, returns a `%Beaver.Deferred{}` value.
+  """
+  @spec parse(String.t(), keyword()) ::
+          {:ok, t()} | {:error, [MLIR.Diagnostic.Entry.t()]} | Deferred.t()
+  def parse(string, opts \\ []) when is_binary(string) do
+    Deferred.from_opts(opts, fn ctx ->
+      {type, diagnostics} = mlirTypeParseGetWithDiagnostics(ctx, ctx, string)
+
+      if MLIR.null?(type),
+        do: {:error, MLIR.Diagnostic.to_entries(diagnostics)},
+        else: {:ok, type}
+    end)
+  end
+
   def get(string, opts \\ []) when is_binary(string) do
     Deferred.from_opts(opts, fn ctx ->
       case CAPI.beaver_raw_type_parse(ctx.ref, string) do
-        nil -> raise "fail to parse type: #{string}"
-        t -> t
+        nil ->
+          {_null, diagnostics} = mlirTypeParseGetWithDiagnostics(ctx, ctx, string)
+
+          raise Beaver.MLIR.ParseError,
+            kind: :type,
+            input: string,
+            diagnostics: MLIR.Diagnostic.to_entries(diagnostics)
+
+        t ->
+          t
       end
     end)
   end
